@@ -57,6 +57,8 @@ main{padding:28px 36px 40px;max-width:1240px;width:100%}
 .update-notice{display:flex;align-items:center;gap:10px;padding:10px 22px;background:#28213a;border-bottom:1px solid #554590;color:#e8e3ff;font-size:13px}
 .update-notice[hidden]{display:none}
 .update-dot{width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:#a78bfa;box-shadow:0 0 12px #a78bfa88}
+.update-copy{display:flex;flex-direction:column;gap:3px}
+.update-copy small{color:#aaa4be;font-size:11px}
 .update-link{margin-left:auto;text-decoration:none}
 .update-dismiss{border:0;background:transparent;color:inherit;font-size:20px;cursor:pointer;padding:0 4px;opacity:.7}
 .status-pill{display:flex;align-items:center;gap:7px;border:1px solid var(--line2);background:#17181d;border-radius:20px;padding:6px 12px 6px 10px;font-size:12px;color:var(--soft);transition:border-color .15s}

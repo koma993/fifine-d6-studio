@@ -146,12 +146,17 @@
   let deviceWriteQueue = Promise.resolve();
   let isApplyingProfile = false;
   let sessionToken = '';
+  let updatePollTimer = null;
+  let updateState = { status: 'idle', latest: '', progress: 0, message: '' };
   let localPlatform = /win/i.test(navigator.platform) ? 'windows' : /mac/i.test(navigator.platform) ? 'mac' : '';
   let localServiceReady = false;
   let obsSessionPassword = '';
   let obsScenes = [];
   let obsState = 'off';          // off | connecting | connected | error
   let obsError = '';
+  let obsRetryTimer = null;
+  let obsRetryAttempt = 0;
+  let obsConnectSequence = 0;
   let telegramState = 'off';
   let telegramUserName = '';
   let deviceStatus = 'off';      // off | connected | error
@@ -675,12 +680,12 @@
     $('obsPort').value = profile.obsConnection?.port || 4455;
     const badge = $('obsIntegrationStatus');
     badge.className = `plugin-badge${{ connected: ' ok', error: ' err', connecting: ' busy' }[obsState] || ''}`;
-    badge.textContent = { off: profile.integrations?.obs?.enabled ? 'Не подключён' : 'Не подключён', connecting: 'Подключаюсь…', connected: 'Подключён', error: 'Ошибка' }[obsState];
+    badge.textContent = { off: 'Не подключён', connecting: obsRetryTimer ? 'Повторяю подключение…' : 'Подключаюсь…', connected: 'Подключён', error: 'Ошибка' }[obsState];
     $('obsIntegrationCard').classList.toggle('connected', obsState === 'connected');
-    $('connectObsButton').textContent = obsState === 'connecting' ? 'Подключаюсь…' : obsState === 'connected' ? 'Переподключить' : 'Подключить OBS';
+    $('connectObsButton').textContent = obsState === 'connecting' ? (obsRetryTimer ? 'Автоподключение…' : 'Подключаюсь…') : obsState === 'connected' ? 'Переподключить' : 'Подключить OBS';
     $('connectObsButton').classList.toggle('primary', obsState !== 'connected');
     $('connectObsButton').classList.toggle('quiet', obsState === 'connected');
-    $('connectObsButton').disabled = obsState === 'connecting';
+    $('connectObsButton').disabled = obsState === 'connecting' && !obsRetryTimer;
     $('obsGoKeys').hidden = obsState !== 'connected';
     const list = $('obsSceneList');
     list.replaceChildren();
@@ -690,7 +695,7 @@
       const chips = document.createElement('div'); chips.className = 'scene-chips';
       for (const scene of obsScenes) { const chip = document.createElement('span'); chip.textContent = scene.name; if (scene.current) { chip.className = 'current'; chip.title = 'Сейчас в эфире'; } chips.append(chip); }
       list.append(note, chips); list.hidden = false;
-    } else if (obsState === 'error' && obsError) {
+    } else if ((obsState === 'error' || obsState === 'connecting') && obsError) {
       const note = document.createElement('small'); note.textContent = obsError; list.append(note); list.hidden = false;
     } else list.hidden = true;
 
@@ -803,7 +808,7 @@
     select.value = [...select.options].some(o => o.value === request) ? request : 'custom';
     const connected = obsState === 'connected';
     const status = $('obsConnectionStatus');
-    status.textContent = connected ? `● Подключён · сцен: ${obsScenes.length}` : obsState === 'connecting' ? 'Подключаюсь…' : 'Не подключён';
+    status.textContent = connected ? `● Подключён · сцен: ${obsScenes.length}` : obsState === 'connecting' ? (obsRetryTimer ? 'Ожидаю OBS, повторяю подключение автоматически…' : 'Подключаюсь…') : 'Не подключён';
     status.classList.toggle('ok', connected);
     const needsScene = select.value === 'SetCurrentProgramScene';
     $('obsOffline').hidden = connected || !needsScene;
@@ -958,6 +963,8 @@
   }
   async function connectObs() {
     if (!localServiceReady) { toast('Подключение к OBS работает только в приложении D6 Studio'); return; }
+    clearTimeout(obsRetryTimer); obsRetryTimer = null; obsRetryAttempt = 0;
+    const sequence = ++obsConnectSequence;
     const host = $('obsHost').value.trim() || '127.0.0.1';
     const port = Number($('obsPort').value || 4455);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -965,35 +972,57 @@
       renderIntegrations(); toast(obsError); return;
     }
     profile.integrations.obs.enabled = true;
+    profile.obsConnection = { host, port };
+    queueSave();
     obsState = 'connecting'; obsError = ''; renderIntegrations(); fillObsPanel();
     const password = $('obsPassword').value;
     try {
       obsScenes = await requestObsScenes({ host, port, password, remember: $('obsRememberPassword').checked, forget: !$('obsRememberPassword').checked });
+      if (sequence !== obsConnectSequence) return;
       obsSessionPassword = password;
-      profile.obsConnection = { host, port };
-      obsState = 'connected';
+      obsState = 'connected'; obsError = ''; obsRetryAttempt = 0;
       queueSave();
       $('obsPassword').value = '';
       toast(`OBS подключён. Найдено сцен: ${obsScenes.length}. Теперь выбери сцену в разделе «Клавиши».`);
     } catch (error) {
+      if (sequence !== obsConnectSequence) return;
       obsSessionPassword = '';
       obsState = 'error'; obsError = friendlyObsError(error.message);
       toast(`OBS: ${obsError}`);
     } finally {
-      renderIntegrations(); fillObsPanel(); updateActionHelp();
+      if (sequence === obsConnectSequence) { renderIntegrations(); fillObsPanel(); updateActionHelp(); }
     }
   }
+  function isTransientObsError(message) { return /ECONNREFUSED|ETIMEDOUT|ECONNRESET|connect|socket hang up|Таймаут|OBS не отвечает/i.test(String(message || '')); }
+  function retryObsConnection(error, sequence) {
+    if (sequence !== obsConnectSequence || !profile.integrations?.obs?.enabled) return;
+    const delays = [1200, 2500, 5000, 10000, 20000, 30000];
+    const delay = delays[Math.min(obsRetryAttempt, delays.length - 1)];
+    obsRetryAttempt += 1;
+    obsState = 'connecting';
+    obsError = `${friendlyObsError(error)} Повторяю подключение автоматически.`;
+    renderIntegrations(); fillObsPanel();
+    clearTimeout(obsRetryTimer);
+    obsRetryTimer = setTimeout(() => { obsRetryTimer = null; void autoConnectObs(); }, delay);
+    renderIntegrations(); fillObsPanel();
+  }
   async function autoConnectObs() {
+    clearTimeout(obsRetryTimer); obsRetryTimer = null;
     if (!profile.integrations?.obs?.enabled || !localServiceReady) return;
+    const sequence = ++obsConnectSequence;
     const endpoint = profile.obsConnection || { host: '127.0.0.1', port: 4455 };
     obsState = 'connecting'; renderIntegrations(); fillObsPanel();
     try {
       obsScenes = await requestObsScenes({ host: endpoint.host, port: endpoint.port });
-      obsState = 'connected';
+      if (sequence !== obsConnectSequence) return;
+      obsState = 'connected'; obsError = ''; obsRetryAttempt = 0;
     } catch (error) {
-      obsState = 'error'; obsError = `Не удалось подключиться автоматически. ${friendlyObsError(error.message)}`;
+      if (sequence !== obsConnectSequence) return;
+      obsSessionPassword = '';
+      if (isTransientObsError(error.message)) retryObsConnection(error.message, sequence);
+      else { obsState = 'error'; obsError = `Не удалось подключиться автоматически. ${friendlyObsError(error.message)}`; }
     }
-    renderIntegrations(); fillObsPanel();
+    if (sequence === obsConnectSequence) { renderIntegrations(); fillObsPanel(); }
   }
   function validColor(v) { return /^#[0-9a-f]{6}$/i.test(v || ''); }
   function flushFields() {
@@ -1863,19 +1892,58 @@
   }
   async function checkForUpdates() {
     if (!localServiceReady || !sessionToken) return;
+    clearTimeout(updatePollTimer);
     try {
       const response = await fetch('/api/update/check', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-D6-Token': sessionToken }, body: '{}' });
       if (!response.ok) return;
       const result = await response.json();
-      if (!result.available || !/^https:\/\/github\.com\/koma993\/fifine-d6-studio\/releases\//.test(result.url || '')) return;
+      if (!result.available) { $('updateNotice').hidden = true; return; }
+      updateState = result;
       $('updateVersion').textContent = `v${result.latest}`;
-      $('updateLink').href = result.url;
       $('updateNotice').hidden = false;
+      renderUpdateStatus();
+      void pollUpdateStatus();
     } catch { /* update check is best effort; offline use remains unaffected */ }
+  }
+  function renderUpdateStatus() {
+    const text = $('updateStatusText'), button = $('updateAction');
+    const platform = localPlatform;
+    if (updateState.status === 'checking') {
+      text.textContent = 'Проверяем пакет обновления…'; button.textContent = 'Подготовка…'; button.disabled = true;
+    } else if (updateState.status === 'downloading') {
+      text.textContent = `Скачивается автоматически${updateState.progress > 0 ? ` · ${updateState.progress}%` : '…'}`;
+      button.textContent = updateState.progress > 0 ? `${updateState.progress}%` : 'Скачиваем…'; button.disabled = true;
+    } else if (updateState.status === 'downloaded') {
+      text.textContent = platform === 'mac' ? 'Загрузка завершена. Нажми, чтобы открыть DMG и заменить приложение.' : 'Обновление загружено и готово к установке.';
+      button.textContent = platform === 'mac' ? 'Открыть DMG' : 'Перезапустить и обновить'; button.disabled = false;
+    } else if (updateState.status === 'error') {
+      text.textContent = updateState.message || 'Не удалось скачать обновление.'; button.textContent = 'Повторить'; button.disabled = false;
+    } else {
+      text.textContent = 'Скачиваем обновление автоматически…'; button.textContent = 'Скачиваем…'; button.disabled = true;
+    }
+  }
+  async function pollUpdateStatus() {
+    if ($('updateNotice').hidden || !sessionToken) return;
+    try {
+      const response = await fetch('/api/update/status', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-D6-Token': sessionToken }, body: '{}' });
+      if (response.ok) { updateState = await response.json(); renderUpdateStatus(); }
+    } catch { /* retry while a download is in progress */ }
+    if (['checking', 'downloading'].includes(updateState.status)) updatePollTimer = setTimeout(() => void pollUpdateStatus(), 1200);
+  }
+  async function applyDownloadedUpdate() {
+    if (updateState.status !== 'downloaded') { void checkForUpdates(); return; }
+    try {
+      const response = await fetch('/api/update/install', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-D6-Token': sessionToken }, body: '{}' });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) { toast(result.error || 'Не удалось открыть установщик'); return; }
+      if (localPlatform === 'mac') toast('Открылся DMG. Перетащи Fifine D6 Studio в «Программы» и подтверди замену.');
+      else { $('updateStatusText').textContent = 'Перезапускаем студию и применяем обновление…'; $('updateAction').disabled = true; }
+    } catch (error) { toast(error.message || 'Не удалось открыть установщик'); }
   }
   $('profileName').value = profile.meta.name || 'Мой профиль';
   wire();
   $('updateDismiss')?.addEventListener('click', () => { $('updateNotice').hidden = true; });
+  $('updateAction')?.addEventListener('click', () => void applyDownloadedUpdate());
   showPage(location.hash.slice(1) || (() => { try { return localStorage.getItem(PAGE_KEY); } catch { return null; } })() || 'device');
   renderDeckPages(); fillRgb(); fillInspector(); renderGrid(); setDeviceState('', 'Не подключён'); void startLocalService();
 })();

@@ -52,7 +52,7 @@
         <input id="importFile" type="file" accept=".d6profile,.json,application/json" hidden>
         <p class="save-line"><span class="saved-dot"></span><span id="saveStatus">Изменения сохраняются автоматически</span></p>
       </section>
-      <footer class="sidebar-foot">DESKTOP <span id="appVersion">0.5.1</span></footer>
+      <footer class="sidebar-foot">DESKTOP <span id="appVersion">0.5.2</span></footer>
     </aside>
 
     <!-- ───────── Основная область ───────── -->
@@ -77,8 +77,8 @@
 
       <div class="update-notice" id="updateNotice" hidden role="status">
         <span class="update-dot" aria-hidden="true"></span>
-        <span><b>Доступно обновление</b> <span id="updateVersion"></span></span>
-        <a class="button primary update-link" id="updateLink" href="#" target="_blank" rel="noopener">Скачать</a>
+        <span class="update-copy"><span><b>Доступно обновление</b> <span id="updateVersion"></span></span><small id="updateStatusText">Скачиваем в фоне…</small></span>
+        <button class="button primary update-link" id="updateAction" type="button" disabled>Скачиваем…</button>
         <button class="update-dismiss" id="updateDismiss" type="button" aria-label="Скрыть уведомление">×</button>
       </div>
 

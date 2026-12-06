@@ -5,7 +5,7 @@ Desktop app for configuring the FIFINE AmpliGame D6 (including rev. 2 `3142:0060
 ## For people using the app
 
 - macOS: open the downloaded `.dmg` and drag **Fifine D6 Studio** to Applications.
-- Windows: run the downloaded `Setup.exe` installer.
+- Windows: run `Fifine D6 Studio Setup.exe`. It installs for the current Windows user, adds the app to the Start menu and appears in installed apps for uninstalling.
 - The sidebar has three sections: **Устройство** (connect the D6, LCD brightness, RGB ring), **Плагины** (OBS Studio and Discord) and **Клавиши** (what each key does and how it looks). The status bar at the top always shows whether D6, OBS and Discord are connected.
 - After approving the D6 once, Studio reconnects to that authorized USB device automatically at startup and when it is plugged back in. It uploads the current key images, labels, brightness and RGB settings on connection, then automatically syncs visual key changes as you edit. The **Синхронизировать** button remains available to force a refresh. The first connection still needs the **Подключить D6** button so macOS can grant device access.
 - After the first USB permission, the D6 connects automatically. Its screens update when you edit captions, icons, images, or colors. Use **Синхронизировать** only to force a refresh.
@@ -14,7 +14,7 @@ Desktop app for configuring the FIFINE AmpliGame D6 (including rev. 2 `3142:0060
 - Choose **Запустить приложение** for a key and browse to a `.app` on Mac or an `.exe`/Start Menu shortcut on Windows. Windows also lets you select installed Microsoft Store apps. The app uses the program's icon on the key when available; a custom symbol or uploaded image can replace it. The app activates an existing window when it is running; otherwise it starts the program in its own working directory. Mac and Windows app selections are stored separately in the portable profile.
 - Discord mute/deafen use the same global shortcuts configured in Discord **User Settings → Keybinds**; the **Плагины** section lists the steps.
 - Telegram messages are sent from your own Telegram account after you connect it in **Плагины** and select a personal chat. The encrypted login session stays in the operating system's app data and is never included in a profile or GitHub upload.
-- Studio checks GitHub Releases on startup. When a newer version is published, it shows **«Доступно обновление»** with a link to download the installer for your platform.
+- Studio checks GitHub Releases on startup and downloads new versions in the background. On Windows, click **«Перезапустить и обновить»** when the download finishes. On macOS, click **«Открыть DMG»**, then drag the new app into Applications and confirm replacement.
 
 ## Building installers
 

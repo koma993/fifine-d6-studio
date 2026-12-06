@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, safeStorage, shell } = require('electron');
+const { app, autoUpdater, BrowserWindow, dialog, safeStorage, shell } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,6 +7,8 @@ const os = require('node:os');
 const zlib = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const WebSocket = require('ws');
 
 const ROOT = __dirname;
@@ -26,6 +28,65 @@ let telegramWorker = null;
 let telegramRequestId = 0;
 let telegramLoginCredentials = null;
 const telegramRequests = new Map();
+let updaterState = { available: false, status: 'idle', latest: '', progress: 0, message: '' };
+let macUpdateInstallerPath = '';
+let windowsAutoUpdaterReady = false;
+
+function setUpdaterState(patch) { updaterState = { ...updaterState, ...patch }; }
+
+function setupWindowsAutoUpdater() {
+  if (process.platform !== 'win32' || !app.isPackaged || process.windowsStore) return;
+  if (!fs.existsSync(path.resolve(path.dirname(process.execPath), '..', 'Update.exe'))) return;
+  autoUpdater.on('checking-for-update', () => setUpdaterState({ status: 'checking', progress: 0, message: '' }));
+  autoUpdater.on('update-available', () => setUpdaterState({ status: 'downloading', progress: 0, message: '' }));
+  autoUpdater.on('download-progress', progress => setUpdaterState({ status: 'downloading', progress: Math.max(0, Math.min(100, Math.round(progress.percent || 0))) }));
+  autoUpdater.on('update-downloaded', () => setUpdaterState({ status: 'downloaded', progress: 100, message: '' }));
+  autoUpdater.on('update-not-available', () => {
+    if (updaterState.available && updaterState.latest) setUpdaterState({ status: 'error', message: 'Сервер обновлений не нашёл пакет. Нажми, чтобы попробовать ещё раз.' });
+  });
+  autoUpdater.on('error', error => setUpdaterState({ status: 'error', message: error?.message || 'Не удалось скачать обновление.' }));
+  autoUpdater.setFeedURL({ url: `https://update.electronjs.org/koma993/fifine-d6-studio/win32-${process.arch}/${app.getVersion()}` });
+  windowsAutoUpdaterReady = true;
+}
+
+async function downloadMacUpdate(asset, latest) {
+  if (!asset?.browser_download_url || !asset.browser_download_url.startsWith('https://github.com/koma993/fifine-d6-studio/releases/download/')) {
+    setUpdaterState({ status: 'error', message: 'Не найдена ссылка на установщик для этого Mac.' }); return;
+  }
+  const filePath = path.join(app.getPath('temp'), 'Fifine-D6-Studio-update.dmg');
+  macUpdateInstallerPath = filePath;
+  try {
+    const response = await fetch(asset.browser_download_url, { signal: AbortSignal.timeout(300_000) });
+    if (!response.ok || !response.body) throw new Error(`Сервер установщика ответил ${response.status}`);
+    const total = Number(response.headers.get('content-length')) || Number(asset.size) || 0;
+    let received = 0;
+    const progress = new Transform({ transform(chunk, encoding, callback) {
+      received += chunk.length;
+      if (total > 0) setUpdaterState({ progress: Math.max(0, Math.min(99, Math.round(received / total * 100))) });
+      callback(null, chunk);
+    } });
+    await pipeline(Readable.fromWeb(response.body), progress, fs.createWriteStream(filePath));
+    setUpdaterState({ latest, status: 'downloaded', progress: 100, message: '' });
+  } catch (error) {
+    try { fs.rmSync(filePath, { force: true }); } catch {}
+    setUpdaterState({ status: 'error', message: error.message || 'Не удалось скачать установщик.' });
+  }
+}
+
+function handleSquirrelStartup() {
+  if (process.platform !== 'win32') return false;
+  const event = process.argv[1];
+  if (!event?.startsWith('--squirrel-')) return false;
+  const appExe = path.basename(process.execPath);
+  const updateExe = path.resolve(path.dirname(process.execPath), '..', 'Update.exe');
+  const action = event === '--squirrel-install' || event === '--squirrel-updated' ? 'createShortcut' : event === '--squirrel-uninstall' ? 'removeShortcut' : '';
+  if (!action) { app.quit(); return true; }
+  const child = spawn(updateExe, [`--${action}=${appExe}`], { detached: true, stdio: 'ignore', windowsHide: true });
+  child.once('error', () => app.quit());
+  child.once('close', () => app.quit());
+  child.unref();
+  return true;
+}
 
 function sendJson(res, status, value) {
   const body = Buffer.from(JSON.stringify(value));
@@ -319,10 +380,45 @@ function createServer() {
           for (let i = 0; i < index; i++) if (latestParts[i] !== currentParts[i]) return false;
           return part > currentParts[index];
         }));
-        return sendJson(res, 200, { current: app.getVersion(), latest, available, url: `https://github.com/koma993/fifine-d6-studio/releases/tag/${encodeURIComponent(release.tag_name || '')}` });
+        if (!available) {
+          setUpdaterState({ available: false, status: 'idle', latest: '', progress: 0, message: '' });
+          return sendJson(res, 200, { current: app.getVersion(), latest, available: false });
+        }
+        if (!app.isPackaged) return sendJson(res, 200, { current: app.getVersion(), latest, available: false });
+        const alreadyRunning = updaterState.latest === latest && ['checking', 'downloading', 'downloaded'].includes(updaterState.status);
+        if (!alreadyRunning) {
+          updaterState = { available: true, status: 'checking', latest, progress: 0, message: '' };
+          if (process.platform === 'win32' && !process.windowsStore && windowsAutoUpdaterReady) {
+            try { autoUpdater.checkForUpdates(); }
+            catch (error) { setUpdaterState({ status: 'error', message: error.message || 'Не удалось запустить обновление.' }); }
+          } else if (process.platform === 'win32') {
+            setUpdaterState({ status: 'error', message: 'Установи D6 Studio через Setup.exe, чтобы включить автообновление.' });
+          } else if (process.platform === 'darwin') {
+            const asset = (release.assets || []).find(item => item.name?.toLowerCase().endsWith(`-${process.arch}.dmg`));
+            if (!asset) setUpdaterState({ status: 'error', message: 'Не найден установщик для архитектуры этого Mac.' });
+            else { setUpdaterState({ status: 'downloading', progress: 0 }); void downloadMacUpdate(asset, latest); }
+          } else setUpdaterState({ status: 'error', message: 'Автообновление не поддерживается на этой платформе.' });
+        }
+        return sendJson(res, 200, { current: app.getVersion(), latest, available: true, status: updaterState.status, progress: updaterState.progress, message: updaterState.message });
       } catch (error) {
         return sendJson(res, 502, { error: error.name === 'AbortError' ? 'Проверка обновлений заняла слишком много времени' : 'Не удалось проверить обновление' });
       }
+    }
+    if (req.method === 'POST' && (req.url === '/api/update/status' || req.url === '/api/update/install')) {
+      if (!isAuthorized(req)) return sendJson(res, 403, { error: 'Forbidden' });
+      if (req.url === '/api/update/status') return sendJson(res, 200, updaterState);
+      if (updaterState.status !== 'downloaded') return sendJson(res, 409, { error: 'Обновление ещё не скачано' });
+      if (process.platform === 'win32' && !process.windowsStore) {
+        sendJson(res, 200, { ok: true });
+        setTimeout(() => autoUpdater.quitAndInstall(), 250);
+        return;
+      }
+      if (process.platform === 'darwin' && macUpdateInstallerPath && fs.existsSync(macUpdateInstallerPath)) {
+        const error = await shell.openPath(macUpdateInstallerPath);
+        if (error) return sendJson(res, 500, { error });
+        return sendJson(res, 200, { ok: true });
+      }
+      return sendJson(res, 501, { error: 'Установка недоступна на этой платформе' });
     }
     if (req.method === 'GET' && req.url === '/api/icon-packs') return sendJson(res, 200, { packs: listIconPacks() });
     if (req.method === 'GET' && req.url.startsWith('/api/icon-packs/asset/')) {
@@ -732,7 +828,9 @@ async function createWindow() {
   await mainWindow.loadURL(`http://${HOST}:${port}/`);
 }
 
-app.whenReady().then(createWindow).catch(error => { console.error(error); dialog.showErrorBox('Fifine D6 Studio', `Не удалось запустить приложение: ${error.message}\nЗакрой старую версию D6 Studio и попробуй снова.`); app.quit(); });
+if (!handleSquirrelStartup()) {
+  app.whenReady().then(() => { setupWindowsAutoUpdater(); return createWindow(); }).catch(error => { console.error(error); dialog.showErrorBox('Fifine D6 Studio', `Не удалось запустить приложение: ${error.message}\nЗакрой старую версию D6 Studio и попробуй снова.`); app.quit(); });
+}
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', () => {

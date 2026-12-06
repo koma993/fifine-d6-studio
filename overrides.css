@@ -41,6 +41,7 @@ code{color:#bc527b}
 .statusbar{background:#fffafdE8;border-bottom-color:#f1dce5}
 .update-notice{background:#fff0f6;border-bottom-color:#f2c8dc;color:#704156}
 .update-dot{background:#e9639d;box-shadow:0 0 12px #e9639d66}
+.update-copy small{color:#a17c8d}
 .store-app-dialog{background:#fffafd;border-color:#f0d7e2;color:#68495a;box-shadow:0 24px 80px #9f4b6a30}
 .store-app-dialog header p,.store-app-option small,.store-app-empty{color:#a17c8d}
 .store-app-dialog>input{background:#fff;border-color:#ead3de;color:#68495a}
