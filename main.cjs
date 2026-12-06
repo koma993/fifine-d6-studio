@@ -425,16 +425,23 @@ function createServer() {
         const timer = setTimeout(() => controller.abort(), 8000);
         let response;
         try {
-          response = await fetch('https://api.github.com/repos/koma993/fifine-d6-studio/releases/latest', {
-            headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Fifine-D6-Studio', 'X-GitHub-Api-Version': '2022-11-28' },
+          response = await fetch(`https://api.github.com/repos/koma993/fifine-d6-studio/releases?per_page=20&d6=${Date.now()}`, {
+            headers: { Accept: 'application/vnd.github+json', 'Cache-Control': 'no-cache', 'User-Agent': 'Fifine-D6-Studio', 'X-GitHub-Api-Version': '2022-11-28' },
             signal: controller.signal
           });
         } finally { clearTimeout(timer); }
-        if (response.status === 404) return sendJson(res, 200, { current: app.getVersion(), available: false });
         if (!response.ok) return sendJson(res, 502, { error: 'Не удалось проверить обновление' });
-        const release = await response.json();
+        const releases = await response.json();
+        if (!Array.isArray(releases)) return sendJson(res, 502, { error: 'GitHub вернул некорректный список релизов' });
+        const parse = value => String(value).match(/^v?(\d+)\.(\d+)\.(\d+)$/)?.slice(1, 4).map(Number);
+        const stableReleases = releases.filter(item => !item.draft && !item.prerelease && parse(item.tag_name)).sort((a, b) => {
+          const left = parse(a.tag_name), right = parse(b.tag_name);
+          for (let i = 0; i < 3; i++) if (left[i] !== right[i]) return right[i] - left[i];
+          return 0;
+        });
+        const release = stableReleases[0];
+        if (!release) return sendJson(res, 200, { current: app.getVersion(), available: false });
         const latest = String(release.tag_name || '').replace(/^v/, '');
-        const parse = value => String(value).match(/^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/)?.slice(1, 4).map(Number);
         const currentParts = parse(app.getVersion()), latestParts = parse(latest);
         const available = !!(currentParts && latestParts && latestParts.some((part, index) => {
           for (let i = 0; i < index; i++) if (latestParts[i] !== currentParts[i]) return false;
@@ -712,6 +719,7 @@ public static class D6WindowFocus {
   public static bool Activate(int processId) {
     IntPtr hwnd = FindWindow(processId);
     if (hwnd == IntPtr.Zero) return false;
+    // Keep an already-visible window's bounds intact; restore only a minimized one.
     if (IsIconic(hwnd)) ShowWindowAsync(hwnd, 9);
     else if (!IsWindowVisible(hwnd)) ShowWindowAsync(hwnd, 5);
     uint windowProcessId, foregroundProcessId;
@@ -719,16 +727,40 @@ public static class D6WindowFocus {
     IntPtr foregroundWindow = GetForegroundWindow(); uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundProcessId);
     bool attachedWindow = windowThread != 0 && currentThread != windowThread && AttachThreadInput(currentThread, windowThread, true);
     bool attachedForeground = foregroundThread != 0 && foregroundThread != currentThread && foregroundThread != windowThread && AttachThreadInput(currentThread, foregroundThread, true);
-    BringWindowToTop(hwnd); SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd); bool activated = SetForegroundWindow(hwnd);
     if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
     if (attachedWindow) AttachThreadInput(currentThread, windowThread, false);
-    return true;
+    IntPtr activeWindow = GetForegroundWindow(); uint activeProcessId;
+    if (activeWindow != IntPtr.Zero) GetWindowThreadProcessId(activeWindow, out activeProcessId);
+    else activeProcessId = 0;
+    return activated || activeProcessId == (uint)processId;
   }
 }
 '@
 Add-Type -TypeDefinition $focusType`;
 
-function runApp(config) {
+function runWindowsPowerShell(script, timeoutMs = 25_000) {
+  return new Promise((resolve, reject) => {
+    let stdout = '', stderr = '', timedOut = false;
+    const powershellExe = path.join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const child = spawn(powershellExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
+    child.stdout.setEncoding('utf8'); child.stdout.on('data', chunk => { if (stdout.length < 16_000) stdout += chunk; });
+    child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { if (stderr.length < 16_000) stderr += chunk; });
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (timedOut) return reject(new Error('PowerShell не успел выполнить действие за 25 секунд'));
+      if (code !== 0) return reject(new Error(stderr.trim() || `PowerShell завершился с кодом ${code}`));
+      resolve(stdout.trim());
+    });
+  });
+}
+
+async function runApp(config) {
   const platformKey = process.platform === 'win32' ? 'windows' : 'mac';
   const selected = config[platformKey];
   const target = typeof selected === 'string' ? selected.trim() : String(selected?.path || '').trim();
@@ -750,17 +782,14 @@ $appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encode
 if ($appId -notmatch '^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$') { throw 'Некорректный идентификатор приложения' }
 $processName = (($appName -split '\\s+')[0] -replace '[^A-Za-z0-9_-]', '')
 $processes = @()
-if ($processName) { $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like ('*' + $processName + '*') }) }
+if ($processName) { $processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue) }
 $focused = $false
 foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
 if ($focused) { 'focused' } else {
   Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('shell:AppsFolder\\' + $appId)
   'opened'
 }`;
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 12000, windowsHide: true });
-    if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error((result.stderr || 'Не удалось открыть приложение Microsoft Store').trim());
-    return 'opened';
+    return (await runWindowsPowerShell(script)).endsWith('focused') ? 'focused' : 'opened';
   }
   if (process.platform === 'win32') {
     const encodedTarget = Buffer.from(target, 'utf8').toString('base64');
@@ -778,7 +807,7 @@ if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw ('Програ
 $target = [System.IO.Path]::GetFullPath($target)
 if (-not $workingDirectory -or -not (Test-Path -LiteralPath $workingDirectory -PathType Container)) { $workingDirectory = Split-Path -LiteralPath $target -Parent }
 $processName = [System.IO.Path]::GetFileNameWithoutExtension($target)
-$processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { try { [string]::Equals($_.Path, $target, [StringComparison]::OrdinalIgnoreCase) -or $_.ProcessName -ieq $processName } catch { $_.ProcessName -ieq $processName } })
+$processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue)
 $focused = $false
 foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
 if ($focused) {
@@ -790,10 +819,8 @@ if ($focused) {
   Start-Process -FilePath $target -WorkingDirectory $workingDirectory
   'started'
 }`;
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 12000 });
-    if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error((result.stderr || 'Не удалось запустить или развернуть приложение').trim());
-    return (result.stdout || '').trim().endsWith('focused') ? 'focused' : 'opened';
+    const result = await runWindowsPowerShell(script);
+    return result.endsWith('focused') ? 'focused' : 'opened';
   }
   throw new Error('Запуск приложений поддерживается в macOS и Windows');
 }

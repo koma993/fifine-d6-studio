@@ -46,6 +46,14 @@ jobs:
             $startupEntry = $run.PSObject.Properties | Where-Object { $_.Value -is [string] -and $_.Value -match '--start-minimized' -and $_.Value -match 'FifineD6Studio' } | Select-Object -First 1
           }
           if (-not $startupEntry) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; throw 'D6 Studio did not register hidden Windows startup' }
+          $session = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/session'
+          $notepadExe = Join-Path $env:WINDIR 'System32/notepad.exe'
+          $notepad = Get-Process -Name 'notepad' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $notepad) { $notepad = Start-Process -FilePath $notepadExe -PassThru; Start-Sleep -Seconds 3 }
+          $payload = @{ action = @{ type = 'app'; config = @{ windows = $notepadExe } } } | ConvertTo-Json -Depth 5
+          $result = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/api/run' -Headers @{ Origin = 'http://127.0.0.1:8765'; 'X-D6-Token' = $session.token } -ContentType 'application/json' -Body $payload
+          if (-not $result.ok -or $result.result -notin @('focused', 'opened', 'started')) { throw 'D6 Studio could not activate or launch an already-running Windows app' }
+          Stop-Process -Name 'notepad' -Force -ErrorAction SilentlyContinue
           Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
