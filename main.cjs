@@ -657,6 +657,54 @@ function platformValue(config, key) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+const WINDOWS_WINDOW_ACTIVATION_SCRIPT = String.raw`$focusType = @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class D6WindowFocus {
+  private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+  [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+  [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+  [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+  [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+  [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint attachTo, bool value);
+  [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+  [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+  public static IntPtr FindWindow(int processId) {
+    IntPtr best = IntPtr.Zero; int bestScore = -1;
+    EnumWindows((hwnd, _) => {
+      uint owner; GetWindowThreadProcessId(hwnd, out owner);
+      if (owner != (uint)processId) return true;
+      int score = (IsWindowVisible(hwnd) ? 4 : 0) + (GetWindowTextLength(hwnd) > 0 ? 2 : 0) + (GetWindow(hwnd, 4) == IntPtr.Zero ? 1 : 0);
+      if (score >= 2 && score > bestScore) { best = hwnd; bestScore = score; }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
+  public static bool Activate(int processId) {
+    IntPtr hwnd = FindWindow(processId);
+    if (hwnd == IntPtr.Zero) return false;
+    if (IsIconic(hwnd)) ShowWindowAsync(hwnd, 9);
+    else if (!IsWindowVisible(hwnd)) ShowWindowAsync(hwnd, 5);
+    uint windowProcessId, foregroundProcessId;
+    uint windowThread = GetWindowThreadProcessId(hwnd, out windowProcessId), currentThread = GetCurrentThreadId();
+    IntPtr foregroundWindow = GetForegroundWindow(); uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundProcessId);
+    bool attachedWindow = windowThread != 0 && currentThread != windowThread && AttachThreadInput(currentThread, windowThread, true);
+    bool attachedForeground = foregroundThread != 0 && foregroundThread != currentThread && foregroundThread != windowThread && AttachThreadInput(currentThread, foregroundThread, true);
+    BringWindowToTop(hwnd); SetForegroundWindow(hwnd);
+    if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
+    if (attachedWindow) AttachThreadInput(currentThread, windowThread, false);
+    return true;
+  }
+}
+'@
+Add-Type -TypeDefinition $focusType`;
+
 function runApp(config) {
   const platformKey = process.platform === 'win32' ? 'windows' : 'mac';
   const selected = config[platformKey];
@@ -673,34 +721,16 @@ function runApp(config) {
     if (!/^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/.test(appId)) throw new Error('Некорректный идентификатор приложения Microsoft Store');
     const encodedId = Buffer.from(appId, 'utf8').toString('base64');
     const encodedName = Buffer.from(String(selected.name || '').trim(), 'utf8').toString('base64');
-    const script = `$appId = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedId}'))
+    const script = `${WINDOWS_WINDOW_ACTIVATION_SCRIPT}
+$appId = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedId}'))
 $appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedName}'))
 if ($appId -notmatch '^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$') { throw 'Некорректный идентификатор приложения' }
-$focusType = @'
-using System;
-using System.Runtime.InteropServices;
-public static class D6WindowFocus {
-  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
-  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
-  public static bool Focus(IntPtr window) {
-    if (window == IntPtr.Zero) return false;
-    uint current = GetCurrentThreadId(), foreground = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
-    bool attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
-    ShowWindowAsync(window, 9); BringWindowToTop(window); bool result = SetForegroundWindow(window);
-    if (attached) AttachThreadInput(current, foreground, false);
-    return result;
-  }
-}
-'@
-Add-Type -TypeDefinition $focusType
 $processName = (($appName -split '\\s+')[0] -replace '[^A-Za-z0-9_-]', '')
-$proc = Get-Process | Where-Object { try { $_.MainWindowHandle -ne 0 -and $_.ProcessName -like ('*' + $processName + '*') } catch { $false } } | Select-Object -First 1
-if ($proc -and [D6WindowFocus]::Focus($proc.MainWindowHandle)) { 'focused' } else {
+$processes = @()
+if ($processName) { $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like ('*' + $processName + '*') }) }
+$focused = $false
+foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
+if ($focused) { 'focused' } else {
   Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('shell:AppsFolder\\' + $appId)
   'opened'
 }`;
@@ -711,7 +741,8 @@ if ($proc -and [D6WindowFocus]::Focus($proc.MainWindowHandle)) { 'focused' } els
   }
   if (process.platform === 'win32') {
     const encodedTarget = Buffer.from(target, 'utf8').toString('base64');
-    const script = `$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedTarget}'))
+    const script = `${WINDOWS_WINDOW_ACTIVATION_SCRIPT}
+$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedTarget}'))
 $appArgs = ''
 $workingDirectory = ''
 if ($target -match '\\.lnk$') {
@@ -724,31 +755,11 @@ if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw ('Програ
 $target = [System.IO.Path]::GetFullPath($target)
 if (-not $workingDirectory -or -not (Test-Path -LiteralPath $workingDirectory -PathType Container)) { $workingDirectory = Split-Path -LiteralPath $target -Parent }
 $processName = [System.IO.Path]::GetFileNameWithoutExtension($target)
-$focusType = @'
-using System;
-using System.Runtime.InteropServices;
-public static class D6WindowFocus {
-  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
-  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
-  public static bool Focus(IntPtr window) {
-    if (window == IntPtr.Zero) return false;
-    uint current = GetCurrentThreadId(), foreground = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
-    bool attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
-    ShowWindowAsync(window, 9); BringWindowToTop(window); bool result = SetForegroundWindow(window);
-    if (attached) AttachThreadInput(current, foreground, false);
-    return result;
-  }
-}
-'@
-Add-Type -TypeDefinition $focusType
-$proc = Get-Process | Where-Object { try { $_.MainWindowHandle -ne 0 -and ([string]::Equals($_.Path, $target, [StringComparison]::OrdinalIgnoreCase) -or $_.ProcessName -ieq $processName) } catch { $false } } | Select-Object -First 1
-if ($proc) {
-  if ([D6WindowFocus]::Focus($proc.MainWindowHandle)) { 'focused' } else { Start-Process -FilePath $target -ArgumentList $appArgs -WorkingDirectory $workingDirectory; 'opened' }
+$processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { try { [string]::Equals($_.Path, $target, [StringComparison]::OrdinalIgnoreCase) -or $_.ProcessName -ieq $processName } catch { $_.ProcessName -ieq $processName } })
+$focused = $false
+foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
+if ($focused) {
+  'focused'
 } elseif ($appArgs) {
   Start-Process -FilePath $target -ArgumentList $appArgs -WorkingDirectory $workingDirectory
   'started'
