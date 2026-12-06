@@ -35,6 +35,18 @@ jobs:
           $programs = [Environment]::GetFolderPath('Programs')
           $shortcut = Get-ChildItem $programs -Filter '*.lnk' -Recurse | Where-Object { $_.BaseName -like '*Fifine*D6*Studio*' } | Select-Object -First 1
           if (-not $shortcut) { throw 'Fifine D6 Studio Start menu shortcut was not installed' }
+          $installedExe = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'FifineD6Studio') -Filter 'fifine-d6-studio.exe' -Recurse | Select-Object -First 1
+          if (-not $installedExe) { throw 'Installed D6 Studio executable was not found' }
+          $app = Start-Process -FilePath $installedExe.FullName -ArgumentList '--start-minimized' -PassThru
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $startupEntry = $null
+          for ($i = 0; $i -lt 30 -and -not $startupEntry; $i++) {
+            Start-Sleep -Seconds 1
+            $run = Get-ItemProperty $runKey
+            $startupEntry = $run.PSObject.Properties | Where-Object { $_.Value -is [string] -and $_.Value -match '--start-minimized' -and $_.Value -match 'FifineD6Studio' } | Select-Object -First 1
+          }
+          if (-not $startupEntry) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; throw 'D6 Studio did not register hidden Windows startup' }
+          Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: Fifine-D6-Studio-${{ matrix.artifact }}

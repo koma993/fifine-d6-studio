@@ -5,7 +5,7 @@ Desktop app for configuring the FIFINE AmpliGame D6 (including rev. 2 `3142:0060
 ## For people using the app
 
 - macOS: open the downloaded `.dmg` and drag **Fifine D6 Studio** to Applications.
-- Windows: run `Fifine D6 Studio Setup.exe`. It installs for the current Windows user, adds the app to the Start menu and appears in installed apps for uninstalling.
+- Windows: run `Fifine D6 Studio Setup.exe`. It installs for the current Windows user, adds the app to the Start menu and appears in installed apps for uninstalling. Closing the window hides D6 Studio in the notification area; choose **Выход** from its tray menu to quit. The app enables Windows startup once and starts hidden in the tray, while its background window keeps D6 connected and synchronized.
 - The sidebar has three sections: **Устройство** (connect the D6, LCD brightness, RGB ring), **Плагины** (OBS Studio and Discord) and **Клавиши** (what each key does and how it looks). The status bar at the top always shows whether D6, OBS and Discord are connected.
 - After approving the D6 once, Studio reconnects to that authorized USB device automatically at startup and when it is plugged back in. It uploads the current key images, labels, brightness and RGB settings on connection, then automatically syncs visual key changes as you edit. The **Синхронизировать** button remains available to force a refresh. The first connection still needs the **Подключить D6** button so macOS can grant device access.
 - After the first USB permission, the D6 connects automatically. Its screens update when you edit captions, icons, images, or colors. Use **Синхронизировать** only to force a refresh.

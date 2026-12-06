@@ -1,7 +1,7 @@
 {
   "name": "fifine-d6-studio",
   "productName": "Fifine D6 Studio",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Desktop configuration app for FIFINE AmpliGame D6",
   "author": "Fifine D6 Studio",
   "main": "main.cjs",

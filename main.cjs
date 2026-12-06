@@ -1,4 +1,4 @@
-const { app, autoUpdater, BrowserWindow, dialog, safeStorage, shell } = require('electron');
+const { app, autoUpdater, BrowserWindow, dialog, Menu, nativeImage, safeStorage, shell, Tray } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -23,6 +23,9 @@ const WALLPAPERS_DIR = path.join(app.getPath('userData'), 'wallpapers');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.png': 'image/png', '.gif': 'image/gif', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg' };
 let server;
 let mainWindow;
+let tray = null;
+let isQuitting = false;
+let startMinimized = process.argv.includes('--start-minimized');
 let obsLive = null;
 let telegramWorker = null;
 let telegramRequestId = 0;
@@ -86,6 +89,40 @@ function handleSquirrelStartup() {
   child.once('close', () => app.quit());
   child.unref();
   return true;
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) { void createWindow(); return; }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function setupWindowsTray() {
+  if (process.platform !== 'win32' || tray) return;
+  const iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="9" fill="#f064a3"/><path d="M9 10h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2l-5 4v-4H9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z" fill="#fff"/><path d="M11 14h10M11 17h10M11 20h6" stroke="#f064a3" stroke-width="1.6" stroke-linecap="round"/></svg>';
+  tray = new Tray(nativeImage.createFromDataURL(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(iconSvg)}`).resize({ width: 32, height: 32 }));
+  tray.setToolTip('Fifine D6 Studio');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Открыть Fifine D6 Studio', click: showMainWindow },
+    { type: 'separator' },
+    { label: 'Выход', click: () => { isQuitting = true; app.quit(); } }
+  ]));
+  tray.on('click', showMainWindow);
+  tray.on('double-click', showMainWindow);
+}
+
+function setupWindowsStartup() {
+  if (process.platform !== 'win32' || !app.isPackaged || process.windowsStore) return;
+  const setupFlag = path.join(app.getPath('userData'), 'windows-startup-configured');
+  if (fs.existsSync(setupFlag)) return;
+  const appExe = path.basename(process.execPath);
+  const squirrelLauncher = path.resolve(path.dirname(process.execPath), '..', appExe);
+  try {
+    app.setLoginItemSettings({ openAtLogin: true, path: squirrelLauncher, args: ['--start-minimized'] });
+    fs.mkdirSync(path.dirname(setupFlag), { recursive: true });
+    fs.writeFileSync(setupFlag, '1');
+  } catch (error) { console.warn('[D6 Studio] Could not enable Windows startup:', error); }
 }
 
 function sendJson(res, status, value) {
@@ -635,7 +672,38 @@ function runApp(config) {
     const appId = String(selected.appId).trim();
     if (!/^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/.test(appId)) throw new Error('Некорректный идентификатор приложения Microsoft Store');
     const encodedId = Buffer.from(appId, 'utf8').toString('base64');
-    const script = `$appId = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedId}'))\nif ($appId -notmatch '^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$') { throw 'Некорректный идентификатор приложения' }\nStart-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('shell:AppsFolder\\' + $appId)\n'opened'`;
+    const encodedName = Buffer.from(String(selected.name || '').trim(), 'utf8').toString('base64');
+    const script = `$appId = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedId}'))
+$appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedName}'))
+if ($appId -notmatch '^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$') { throw 'Некорректный идентификатор приложения' }
+$focusType = @'
+using System;
+using System.Runtime.InteropServices;
+public static class D6WindowFocus {
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+  public static bool Focus(IntPtr window) {
+    if (window == IntPtr.Zero) return false;
+    uint current = GetCurrentThreadId(), foreground = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+    bool attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+    ShowWindowAsync(window, 9); BringWindowToTop(window); bool result = SetForegroundWindow(window);
+    if (attached) AttachThreadInput(current, foreground, false);
+    return result;
+  }
+}
+'@
+Add-Type -TypeDefinition $focusType
+$processName = (($appName -split '\\s+')[0] -replace '[^A-Za-z0-9_-]', '')
+$proc = Get-Process | Where-Object { try { $_.MainWindowHandle -ne 0 -and $_.ProcessName -like ('*' + $processName + '*') } catch { $false } } | Select-Object -First 1
+if ($proc -and [D6WindowFocus]::Focus($proc.MainWindowHandle)) { 'focused' } else {
+  Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('shell:AppsFolder\\' + $appId)
+  'opened'
+}`;
     const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 12000, windowsHide: true });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error((result.stderr || 'Не удалось открыть приложение Microsoft Store').trim());
@@ -655,20 +723,32 @@ if ($target -match '\\.lnk$') {
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw ('Программа не найдена: ' + $target) }
 $target = [System.IO.Path]::GetFullPath($target)
 if (-not $workingDirectory -or -not (Test-Path -LiteralPath $workingDirectory -PathType Container)) { $workingDirectory = Split-Path -LiteralPath $target -Parent }
+$processName = [System.IO.Path]::GetFileNameWithoutExtension($target)
 $focusType = @'
 using System;
 using System.Runtime.InteropServices;
 public static class D6WindowFocus {
   [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+  public static bool Focus(IntPtr window) {
+    if (window == IntPtr.Zero) return false;
+    uint current = GetCurrentThreadId(), foreground = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+    bool attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+    ShowWindowAsync(window, 9); BringWindowToTop(window); bool result = SetForegroundWindow(window);
+    if (attached) AttachThreadInput(current, foreground, false);
+    return result;
+  }
 }
 '@
 Add-Type -TypeDefinition $focusType
-$proc = Get-Process | Where-Object { try { [string]::Equals($_.Path, $target, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowHandle -ne 0 } catch { $false } } | Select-Object -First 1
+$proc = Get-Process | Where-Object { try { $_.MainWindowHandle -ne 0 -and ([string]::Equals($_.Path, $target, [StringComparison]::OrdinalIgnoreCase) -or $_.ProcessName -ieq $processName) } catch { $false } } | Select-Object -First 1
 if ($proc) {
-  [void][D6WindowFocus]::ShowWindowAsync($proc.MainWindowHandle, 9)
-  [void][D6WindowFocus]::SetForegroundWindow($proc.MainWindowHandle)
-  'focused'
+  if ([D6WindowFocus]::Focus($proc.MainWindowHandle)) { 'focused' } else { Start-Process -FilePath $target -ArgumentList $appArgs -WorkingDirectory $workingDirectory; 'opened' }
 } elseif ($appArgs) {
   Start-Process -FilePath $target -ArgumentList $appArgs -WorkingDirectory $workingDirectory
   'started'
@@ -821,19 +901,34 @@ async function createWindow() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(PORT, HOST, resolve); });
   }
   const port = server.address().port;
-  mainWindow = new BrowserWindow({ width: 1440, height: 980, minWidth: 980, minHeight: 700, title: 'Fifine D6 Studio', webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
+  mainWindow = new BrowserWindow({ width: 1440, height: 980, minWidth: 980, minHeight: 700, title: 'Fifine D6 Studio', show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
   setupHid(mainWindow);
   mainWindow.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  mainWindow.on('ready-to-show', () => { if (!startMinimized) mainWindow?.show(); startMinimized = false; });
+  mainWindow.on('close', event => {
+    if (process.platform === 'win32' && !isQuitting) { event.preventDefault(); mainWindow?.hide(); }
+  });
   mainWindow.on('closed', () => { mainWindow = null; });
   await mainWindow.loadURL(`http://${HOST}:${port}/`);
 }
 
 if (!handleSquirrelStartup()) {
-  app.whenReady().then(() => { setupWindowsAutoUpdater(); return createWindow(); }).catch(error => { console.error(error); dialog.showErrorBox('Fifine D6 Studio', `Не удалось запустить приложение: ${error.message}\nЗакрой старую версию D6 Studio и попробуй снова.`); app.quit(); });
+  if (!app.requestSingleInstanceLock()) app.quit();
+  else {
+    app.on('second-instance', () => showMainWindow());
+    app.whenReady().then(() => {
+      setupWindowsAutoUpdater();
+      setupWindowsTray();
+      setupWindowsStartup();
+      return createWindow();
+    }).catch(error => { console.error(error); dialog.showErrorBox('Fifine D6 Studio', `Не удалось запустить приложение: ${error.message}\nЗакрой старую версию D6 Studio и попробуй снова.`); app.quit(); });
+  }
 }
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('window-all-closed', () => { if (process.platform !== 'darwin' && process.platform !== 'win32') app.quit(); });
 app.on('before-quit', () => {
+  isQuitting = true;
+  if (tray) { tray.destroy(); tray = null; }
   if (server) server.close();
   if (telegramWorker) { const worker = telegramWorker; telegramWorker = null; void worker.terminate(); }
   rejectTelegramRequests(new Error('Приложение закрывается'));
