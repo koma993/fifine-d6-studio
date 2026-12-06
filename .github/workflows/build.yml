@@ -54,6 +54,16 @@ jobs:
           $result = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/api/run' -Headers @{ Origin = 'http://127.0.0.1:8765'; 'X-D6-Token' = $session.token } -ContentType 'application/json' -Body $payload
           if (-not $result.ok -or $result.result -ne 'focused') { throw "D6 Studio did not switch to the already-running Notepad window (result: $($result.result))" }
           Stop-Process -Name 'notepad' -Force -ErrorAction SilentlyContinue
+          $payload = @{ action = @{ type = 'app'; config = @{ windows = $notepadExe } } } | ConvertTo-Json -Depth 5
+          $result = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/api/run' -Headers @{ Origin = 'http://127.0.0.1:8765'; 'X-D6-Token' = $session.token } -ContentType 'application/json' -Body $payload
+          if (-not $result.ok -or $result.result -ne 'opened') { throw "D6 Studio could not launch the closed Notepad EXE (result: $($result.result))" }
+          $launched = $false
+          for ($i = 0; $i -lt 10 -and -not $launched; $i++) {
+            Start-Sleep -Seconds 1
+            $launched = [bool](Get-Process -Name 'notepad' -ErrorAction SilentlyContinue)
+          }
+          if (-not $launched) { throw 'D6 Studio reported success but the Notepad EXE did not start' }
+          Stop-Process -Name 'notepad' -Force -ErrorAction SilentlyContinue
           Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:

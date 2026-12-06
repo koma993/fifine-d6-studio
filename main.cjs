@@ -795,32 +795,33 @@ if ($focused) { 'focused' } else {
     const encodedTarget = Buffer.from(target, 'utf8').toString('base64');
     const script = `${WINDOWS_WINDOW_ACTIVATION_SCRIPT}
 $target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedTarget}'))
-$appArgs = ''
-$workingDirectory = ''
 if ($target -match '\\.lnk$') {
   $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($target)
   $target = $shortcut.TargetPath
-  $appArgs = $shortcut.Arguments
-  $workingDirectory = $shortcut.WorkingDirectory
 }
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw ('Программа не найдена: ' + $target) }
 $target = [System.IO.Path]::GetFullPath($target)
-if (-not $workingDirectory -or -not (Test-Path -LiteralPath $workingDirectory -PathType Container)) { $workingDirectory = Split-Path -LiteralPath $target -Parent }
 $processName = [System.IO.Path]::GetFileNameWithoutExtension($target)
 $processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue)
 $focused = $false
 foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
-if ($focused) {
-  'focused'
-} elseif ($appArgs) {
-  Start-Process -FilePath $target -ArgumentList $appArgs -WorkingDirectory $workingDirectory
-  'started'
-} else {
-  Start-Process -FilePath $target -WorkingDirectory $workingDirectory
-  'started'
-}`;
-    const result = await runWindowsPowerShell(script);
-    return result.endsWith('focused') ? 'focused' : 'opened';
+if ($focused) { 'focused' } else { 'launch' }`;
+    // Let PowerShell handle only shortcut resolution and existing-window focus.
+    // Launching a regular EXE from a hidden PowerShell child can silently fail
+    // for GUI apps, so start the executable directly from Electron instead.
+    try {
+      const result = await runWindowsPowerShell(script, 5_000);
+      if (result.endsWith('focused')) return 'focused';
+    } catch { /* Fall back to the native Windows launch path below. */ }
+    const launchTarget = /\.lnk$/i.test(target) ? path.join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'explorer.exe') : target;
+    const launchArgs = launchTarget === target ? [] : [target];
+    return new Promise((resolve, reject) => {
+      const child = spawn(launchTarget, launchArgs, {
+        cwd: path.dirname(target), detached: true, stdio: 'ignore', windowsHide: false
+      });
+      child.once('error', reject);
+      child.once('spawn', () => { child.unref(); resolve('opened'); });
+    });
   }
   throw new Error('Запуск приложений поддерживается в macOS и Windows');
 }
