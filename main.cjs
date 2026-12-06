@@ -702,9 +702,11 @@ public static class D6WindowFocus {
   [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
   [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint attachTo, bool value);
-  [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+  [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
   [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hwnd);
   [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern IntPtr SetActiveWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr hwnd);
   public static IntPtr FindWindow(int processId) {
     IntPtr best = IntPtr.Zero; int bestScore = -1;
     EnumWindows((hwnd, _) => {
@@ -720,14 +722,17 @@ public static class D6WindowFocus {
     IntPtr hwnd = FindWindow(processId);
     if (hwnd == IntPtr.Zero) return false;
     // Keep an already-visible window's bounds intact; restore only a minimized one.
-    if (IsIconic(hwnd)) ShowWindowAsync(hwnd, 9);
-    else if (!IsWindowVisible(hwnd)) ShowWindowAsync(hwnd, 5);
+    if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
+    else if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, 5);
     uint windowProcessId, foregroundProcessId;
     uint windowThread = GetWindowThreadProcessId(hwnd, out windowProcessId), currentThread = GetCurrentThreadId();
     IntPtr foregroundWindow = GetForegroundWindow(); uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundProcessId);
     bool attachedWindow = windowThread != 0 && currentThread != windowThread && AttachThreadInput(currentThread, windowThread, true);
     bool attachedForeground = foregroundThread != 0 && foregroundThread != currentThread && foregroundThread != windowThread && AttachThreadInput(currentThread, foregroundThread, true);
-    BringWindowToTop(hwnd); SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
     if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
     if (attachedWindow) AttachThreadInput(currentThread, windowThread, false);
     // Windows may return false even after accepting the activation request.
@@ -782,7 +787,7 @@ $appName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encode
 if ($appId -notmatch '^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$') { throw 'Некорректный идентификатор приложения' }
 $processName = (($appName -split '\\s+')[0] -replace '[^A-Za-z0-9_-]', '')
 $processes = @()
-if ($processName) { $processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue) }
+if ($processName) { $processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Sort-Object @{ Expression = { if ($_.MainWindowHandle -ne [IntPtr]::Zero) { 0 } else { 1 } } }, StartTime) }
 $focused = $false
 foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
 if ($focused) { 'focused' } else {
@@ -802,7 +807,7 @@ if ($target -match '\\.lnk$') {
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw ('Программа не найдена: ' + $target) }
 $target = [System.IO.Path]::GetFullPath($target)
 $processName = [System.IO.Path]::GetFileNameWithoutExtension($target)
-$processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue)
+$processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Sort-Object @{ Expression = { if ($_.MainWindowHandle -ne [IntPtr]::Zero) { 0 } else { 1 } } }, StartTime)
 $focused = $false
 foreach ($proc in $processes) { if ([D6WindowFocus]::Activate($proc.Id)) { $focused = $true; break } }
 if ($focused) { 'focused' } else { 'launch' }`;
