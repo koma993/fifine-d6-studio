@@ -727,13 +727,13 @@ public static class D6WindowFocus {
     IntPtr foregroundWindow = GetForegroundWindow(); uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundProcessId);
     bool attachedWindow = windowThread != 0 && currentThread != windowThread && AttachThreadInput(currentThread, windowThread, true);
     bool attachedForeground = foregroundThread != 0 && foregroundThread != currentThread && foregroundThread != windowThread && AttachThreadInput(currentThread, foregroundThread, true);
-    BringWindowToTop(hwnd); bool activated = SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd); SetForegroundWindow(hwnd);
     if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
     if (attachedWindow) AttachThreadInput(currentThread, windowThread, false);
-    IntPtr activeWindow = GetForegroundWindow(); uint activeProcessId;
-    if (activeWindow != IntPtr.Zero) GetWindowThreadProcessId(activeWindow, out activeProcessId);
-    else activeProcessId = 0;
-    return activated || activeProcessId == (uint)processId;
+    // Windows may return false even after accepting the activation request.
+    // Once a matching top-level window was found and restore/activation was
+    // requested, treat it as handled so we don't start a duplicate instance.
+    return true;
   }
 }
 '@

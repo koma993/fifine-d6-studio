@@ -52,7 +52,7 @@ jobs:
           if (-not $notepad) { $notepad = Start-Process -FilePath $notepadExe -PassThru; Start-Sleep -Seconds 3 }
           $payload = @{ action = @{ type = 'app'; config = @{ windows = $notepadExe } } } | ConvertTo-Json -Depth 5
           $result = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8765/api/run' -Headers @{ Origin = 'http://127.0.0.1:8765'; 'X-D6-Token' = $session.token } -ContentType 'application/json' -Body $payload
-          if (-not $result.ok -or $result.result -notin @('focused', 'opened', 'started')) { throw 'D6 Studio could not activate or launch an already-running Windows app' }
+          if (-not $result.ok -or $result.result -ne 'focused') { throw "D6 Studio did not switch to the already-running Notepad window (result: $($result.result))" }
           Stop-Process -Name 'notepad' -Force -ErrorAction SilentlyContinue
           Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
