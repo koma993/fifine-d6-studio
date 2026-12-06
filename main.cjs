@@ -34,10 +34,11 @@ const telegramRequests = new Map();
 let updaterState = { available: false, status: 'idle', latest: '', progress: 0, message: '' };
 let macUpdateInstallerPath = '';
 let windowsAutoUpdaterReady = false;
+let windowsUpdateManifest = '';
 
 function setUpdaterState(patch) { updaterState = { ...updaterState, ...patch }; }
 
-function setupWindowsAutoUpdater() {
+function setupWindowsAutoUpdater(port) {
   if (process.platform !== 'win32' || !app.isPackaged || process.windowsStore) return;
   if (!fs.existsSync(path.resolve(path.dirname(process.execPath), '..', 'Update.exe'))) return;
   autoUpdater.on('checking-for-update', () => setUpdaterState({ status: 'checking', progress: 0, message: '' }));
@@ -48,8 +49,22 @@ function setupWindowsAutoUpdater() {
     if (updaterState.available && updaterState.latest) setUpdaterState({ status: 'error', message: 'Сервер обновлений не нашёл пакет. Нажми, чтобы попробовать ещё раз.' });
   });
   autoUpdater.on('error', error => setUpdaterState({ status: 'error', message: error?.message || 'Не удалось скачать обновление.' }));
-  autoUpdater.setFeedURL({ url: `https://update.electronjs.org/koma993/fifine-d6-studio/win32-${process.arch}/${app.getVersion()}` });
+  autoUpdater.setFeedURL({ url: `http://${HOST}:${port}/updates/win32/${app.getVersion()}` });
   windowsAutoUpdaterReady = true;
+}
+
+async function prepareWindowsUpdateManifest(release) {
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const manifestAsset = assets.find(asset => asset.name === 'RELEASES');
+  const packageAsset = assets.find(asset => /^FifineD6Studio-\d+\.\d+\.\d+-full\.nupkg$/i.test(asset.name || ''));
+  if (!manifestAsset?.browser_download_url || !packageAsset?.browser_download_url) throw new Error('В релизе отсутствует Windows-пакет Squirrel');
+  const response = await fetch(manifestAsset.browser_download_url, { signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error(`Не удалось получить RELEASES из GitHub (${response.status})`);
+  const contents = (await response.text()).replace(/^\uFEFF/, '');
+  const entry = contents.split(/\r?\n/).map(line => line.trim()).find(Boolean);
+  const match = entry?.match(/^([a-f0-9]{40})\s+(\S+)\s+(\d+)$/i);
+  if (!match || path.basename(match[2]) !== packageAsset.name || Number(match[3]) !== Number(packageAsset.size)) throw new Error('RELEASES не совпадает с Windows-пакетом релиза');
+  windowsUpdateManifest = `${match[1]} ${packageAsset.browser_download_url} ${match[3]}\r\n`;
 }
 
 async function downloadMacUpdate(asset, latest) {
@@ -391,6 +406,14 @@ function serveStatic(req, res) {
 
 function createServer() {
   return http.createServer(async (req, res) => {
+    const requestPath = new URL(req.url, `http://${HOST}`).pathname;
+    if (req.method === 'GET' && /^\/updates\/win32\/\d+\.\d+\.\d+\/RELEASES$/i.test(requestPath)) {
+      if (process.platform !== 'win32' || req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== `${HOST}:${server.address().port}`) return sendJson(res, 403, { error: 'Forbidden' });
+      if (!windowsUpdateManifest) return sendJson(res, 503, { error: 'Windows update manifest is not ready' });
+      const body = Buffer.from(windowsUpdateManifest, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': body.length });
+      return res.end(body);
+    }
     if (req.method === 'GET' && req.url === '/api/session') {
       res.setHeader('Cache-Control', 'no-store');
       return sendJson(res, 200, { token: TOKEN, platform: process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux', version: app.getVersion() });
@@ -426,7 +449,7 @@ function createServer() {
         if (!alreadyRunning) {
           updaterState = { available: true, status: 'checking', latest, progress: 0, message: '' };
           if (process.platform === 'win32' && !process.windowsStore && windowsAutoUpdaterReady) {
-            try { autoUpdater.checkForUpdates(); }
+            try { await prepareWindowsUpdateManifest(release); autoUpdater.checkForUpdates(); }
             catch (error) { setUpdaterState({ status: 'error', message: error.message || 'Не удалось запустить обновление.' }); }
           } else if (process.platform === 'win32') {
             setUpdaterState({ status: 'error', message: 'Установи D6 Studio через Setup.exe, чтобы включить автообновление.' });
@@ -912,6 +935,7 @@ async function createWindow() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(PORT, HOST, resolve); });
   }
   const port = server.address().port;
+  setupWindowsAutoUpdater(port);
   mainWindow = new BrowserWindow({ width: 1440, height: 980, minWidth: 980, minHeight: 700, title: 'Fifine D6 Studio', show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
   setupHid(mainWindow);
   mainWindow.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
@@ -928,7 +952,6 @@ if (!handleSquirrelStartup()) {
   else {
     app.on('second-instance', () => showMainWindow());
     app.whenReady().then(() => {
-      setupWindowsAutoUpdater();
       setupWindowsTray();
       setupWindowsStartup();
       return createWindow();
