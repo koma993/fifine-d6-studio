@@ -52,7 +52,7 @@
         <input id="importFile" type="file" accept=".d6profile,.json,application/json" hidden>
         <p class="save-line"><span class="saved-dot"></span><span id="saveStatus">Изменения сохраняются автоматически</span></p>
       </section>
-      <footer class="sidebar-foot">DESKTOP <span id="appVersion">0.5.0</span></footer>
+      <footer class="sidebar-foot">DESKTOP <span id="appVersion">0.5.1</span></footer>
     </aside>
 
     <!-- ───────── Основная область ───────── -->
@@ -367,6 +367,15 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
+  <div class="store-app-modal" id="storeAppModal" hidden>
+    <div class="store-app-backdrop" data-store-app-close></div>
+    <section class="store-app-dialog" role="dialog" aria-modal="true" aria-labelledby="storeAppTitle">
+      <header><div><h2 id="storeAppTitle">Приложения Microsoft Store</h2><p>Выбери установленное приложение для этой клавиши.</p></div><button class="update-dismiss" id="storeAppClose" type="button" aria-label="Закрыть">×</button></header>
+      <input id="storeAppSearch" type="search" placeholder="Поиск приложения…" autocomplete="off">
+      <div class="store-app-list" id="storeAppList" role="listbox" aria-label="Установленные приложения"></div>
+      <p class="store-app-empty" id="storeAppEmpty" hidden></p>
+    </section>
+  </div>
   <div class="icon-hover-preview" id="iconHoverPreview" aria-hidden="true"><img id="iconHoverImage" alt=""><small id="iconHoverLabel"></small></div>
   <script src="app.js"></script>
 </body>

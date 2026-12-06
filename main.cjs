@@ -92,6 +92,29 @@ function telegramCall(method, payload = {}) {
   });
 }
 
+function listWindowsStoreApps() {
+  const script = "$ErrorActionPreference='Stop'; $apps=Get-StartApps | Where-Object { $_.AppID -match '^[^!]+![^!]+$' } | Select-Object Name,AppID | Sort-Object Name; $apps | ConvertTo-Json -Compress";
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', settled = false;
+    const timer = setTimeout(() => { child.kill(); finish(new Error('Поиск приложений Microsoft Store занял слишком много времени')); }, 15_000);
+    const finish = error => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      if (error) return reject(error);
+      try {
+        const parsed = JSON.parse(stdout || '[]');
+        const apps = (Array.isArray(parsed) ? parsed : [parsed]).filter(item => item && item.Name && item.AppID).map(item => ({ name: String(item.Name).trim(), appId: String(item.AppID).trim() })).filter(item => item.name && /^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/.test(item.appId));
+        resolve(apps);
+      } catch { reject(new Error(stderr.trim() || 'Не удалось прочитать список приложений Microsoft Store')); }
+    };
+    child.stdout.on('data', chunk => { stdout += chunk.toString(); if (stdout.length > 2_000_000) { child.kill(); finish(new Error('Список приложений Microsoft Store слишком большой')); } });
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); if (stderr.length > 16_000) stderr = stderr.slice(-16_000); });
+    child.on('error', error => finish(new Error(`Не удалось запустить поиск приложений: ${error.message}`)));
+    child.on('close', code => code === 0 ? finish() : finish(new Error(stderr.trim() || `Не удалось получить приложения Microsoft Store (код ${code})`)));
+  });
+}
+
 function macAppIconDataUrl(appPath) {
   if (!appPath.toLowerCase().endsWith('.app')) return null;
   const resources = path.join(appPath, 'Contents', 'Resources');
@@ -324,7 +347,7 @@ function createServer() {
       return;
     }
     if (req.method === 'GET') return serveStatic(req, res);
-    if (req.method !== 'POST' || !['/api/run', '/api/obs/scenes', '/api/telegram/send-code', '/api/telegram/verify-code', '/api/telegram/verify-password', '/api/telegram/status', '/api/telegram/chats', '/api/telegram/disconnect', '/api/pick-app', '/api/app-icon', '/api/import-icon-pack', '/api/wallpaper', '/api/image'].includes(req.url)) return sendJson(res, 404, { error: 'Not found' });
+    if (req.method !== 'POST' || !['/api/run', '/api/obs/scenes', '/api/telegram/send-code', '/api/telegram/verify-code', '/api/telegram/verify-password', '/api/telegram/status', '/api/telegram/chats', '/api/telegram/disconnect', '/api/pick-app', '/api/store-apps', '/api/app-icon', '/api/import-icon-pack', '/api/wallpaper', '/api/image'].includes(req.url)) return sendJson(res, 404, { error: 'Not found' });
     if (!isAuthorized(req)) return sendJson(res, 403, { error: 'Unauthorized local request' });
     try {
       if (req.url === '/api/import-icon-pack') {
@@ -362,6 +385,10 @@ function createServer() {
         if (process.platform === 'win32' && !/\.(exe|lnk)$/i.test(selectedPath)) throw new Error('Выбери программу .exe или ярлык .lnk');
         const name = path.basename(selectedPath).replace(/\.app$/i, '');
         return sendJson(res, 200, { canceled: false, path: selectedPath, name });
+      }
+      if (req.url === '/api/store-apps') {
+        if (process.platform !== 'win32') throw new Error('Приложения Microsoft Store можно выбрать только в Windows');
+        return sendJson(res, 200, { apps: await listWindowsStoreApps() });
       }
       if (req.url === '/api/app-icon') {
         const iconPath = String(payload.path || '').trim();
@@ -501,11 +528,21 @@ function runApp(config) {
   const platformKey = process.platform === 'win32' ? 'windows' : 'mac';
   const selected = config[platformKey];
   const target = typeof selected === 'string' ? selected.trim() : String(selected?.path || '').trim();
-  if (!target) throw new Error(`Не выбрано приложение для ${platformKey === 'windows' ? 'Windows' : 'Mac'}`);
+  if (!target && !(process.platform === 'win32' && selected && typeof selected === 'object' && selected.appId)) throw new Error(`Не выбрано приложение для ${platformKey === 'windows' ? 'Windows' : 'Mac'}`);
   if (process.platform === 'darwin') {
     const result = spawnSync('open', ['-a', target], { encoding: 'utf8', timeout: 10000 });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error((result.stderr || 'Не удалось открыть приложение').trim());
+    return 'opened';
+  }
+  if (process.platform === 'win32' && selected && typeof selected === 'object' && selected.appId) {
+    const appId = String(selected.appId).trim();
+    if (!/^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/.test(appId)) throw new Error('Некорректный идентификатор приложения Microsoft Store');
+    const encodedId = Buffer.from(appId, 'utf8').toString('base64');
+    const script = `$appId = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedId}'))\nif ($appId -notmatch '^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$') { throw 'Некорректный идентификатор приложения' }\nStart-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('shell:AppsFolder\\' + $appId)\n'opened'`;
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 12000, windowsHide: true });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error((result.stderr || 'Не удалось открыть приложение Microsoft Store').trim());
     return 'opened';
   }
   if (process.platform === 'win32') {
@@ -521,6 +558,7 @@ if ($target -match '\\.lnk$') {
 }
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw ('Программа не найдена: ' + $target) }
 $target = [System.IO.Path]::GetFullPath($target)
+if (-not $workingDirectory -or -not (Test-Path -LiteralPath $workingDirectory -PathType Container)) { $workingDirectory = Split-Path -LiteralPath $target -Parent }
 $focusType = @'
 using System;
 using System.Runtime.InteropServices;
@@ -535,14 +573,11 @@ if ($proc) {
   [void][D6WindowFocus]::ShowWindowAsync($proc.MainWindowHandle, 9)
   [void][D6WindowFocus]::SetForegroundWindow($proc.MainWindowHandle)
   'focused'
-} elseif ($appArgs -and $workingDirectory) {
+} elseif ($appArgs) {
   Start-Process -FilePath $target -ArgumentList $appArgs -WorkingDirectory $workingDirectory
   'started'
-} elseif ($appArgs) {
-  Start-Process -FilePath $target -ArgumentList $appArgs
-  'started'
 } else {
-  Start-Process -FilePath $target
+  Start-Process -FilePath $target -WorkingDirectory $workingDirectory
   'started'
 }`;
     const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 12000 });

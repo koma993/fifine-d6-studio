@@ -6,6 +6,8 @@
   const icons = ['⌘', '◉', '♫', '◌', '▣', '◍', '●', '▤', '▥', '◉', '⌑', '⌕', '✳', '◷', '⋯'];
   const colors = ['#7068ed', '#4b91d1', '#e58a4d', '#de637b', '#56a6a0', '#6f83d7', '#806ff2', '#4d79a5', '#a16cc9', '#d65763', '#6d9d6f', '#4f95a2', '#aa8559', '#697ba5', '#766d91'];
   let activeIconCategory = 'Все';
+  let cachedStoreApps = null;
+  let storeAppTarget = null;
   const iconCategories = ['Все', 'Встроенные', 'Приложения', 'Медиа', 'Стрим', 'Система', 'Утилиты'];
   const iconLibrary = [
     ['grid', 'Приложения', 'Приложения', '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'],
@@ -662,7 +664,7 @@
       const selectedApp = config[key];
       const appPath = typeof selectedApp === 'string' ? selectedApp : selectedApp?.path || '';
       const appName = typeof selectedApp === 'object' && selectedApp ? selectedApp.name : '';
-      text = appPath ? `${appName || appPath} запустится по нажатию клавиши. Если окно уже открыто, оно выйдет на передний план.` : 'Выбери программу на этом компьютере кнопкой «Выбрать программу». Для профиля на другой системе укажи её отдельно.';
+      text = selectedApp?.appId ? `${appName || 'Приложение Microsoft Store'} запустится по нажатию клавиши.` : appPath ? `${appName || appPath} запустится по нажатию клавиши. Если окно уже открыто, оно выйдет на передний план.` : 'Выбери программу на этом компьютере кнопкой «Выбрать программу». Для профиля на другой системе укажи её отдельно.';
     }
     if (type === 'url' && /discord\.com\/channels\/SERVER_ID/.test(config.url || '')) text = 'Открой нужный канал в Discord, нажми на него правой кнопкой → «Копировать ссылку» и вставь ссылку сюда.';
     help.textContent = text;
@@ -856,7 +858,8 @@
         const wrapper = document.createElement('label'); wrapper.className = 'field-label'; wrapper.textContent = label.toUpperCase();
         const row = document.createElement('div'); row.className = 'app-picker-row';
         const input = document.createElement('input'); input.type = 'text'; input.placeholder = placeholder;
-        const entry = config[key]; input.value = typeof entry === 'string' ? entry : entry?.path || '';
+        const entry = config[key]; input.value = typeof entry === 'string' ? entry : entry?.appId ? entry.name || 'Приложение Microsoft Store' : entry?.path || '';
+        input.readOnly = !!entry?.appId;
         input.addEventListener('input', () => {
           const next = readConfig(); if (!next) return;
           const current = next[key];
@@ -867,6 +870,10 @@
         if (localPlatform && key === localPlatform) {
           const choose = document.createElement('button'); choose.type = 'button'; choose.className = 'button quiet small'; choose.textContent = 'Выбрать программу';
           choose.addEventListener('click', () => pickApp(key, input)); row.append(choose);
+          if (localPlatform === 'windows') {
+            const storeChoose = document.createElement('button'); storeChoose.type = 'button'; storeChoose.className = 'button quiet small'; storeChoose.textContent = 'Store…'; storeChoose.title = 'Выбрать приложение Microsoft Store';
+            storeChoose.addEventListener('click', () => void openStoreAppPicker(key, input)); row.append(storeChoose);
+          }
         }
         wrapper.append(row); root.append(wrapper);
       }
@@ -1108,13 +1115,56 @@
       if (result.canceled) return;
       const config = readConfig() || {};
       config[platformKey] = { path: result.path, name: result.name };
-      writeConfig(config); flushFields(); input.value = result.path; updateActionHelp();
+      writeConfig(config); flushFields(); input.readOnly = false; input.value = result.path; updateActionHelp();
       const key = keyData(); key.appIcon = null; key.appIconName = result.name; key.icon = ''; key.iconId = null; clearPackedIcon(key);
       updateImageField(key); saveProfileNow(); renderGrid();
       toast(`Выбрано: ${result.name}`);
       void loadPickedAppIcon(result.path, result.name, platformKey, key);
     } catch (error) { toast(error.message || 'Не удалось выбрать программу'); }
   }
+  function renderStoreAppChoices() {
+    const root = $('storeAppList'), empty = $('storeAppEmpty'), query = $('storeAppSearch').value.trim().toLocaleLowerCase();
+    root.replaceChildren();
+    const matches = (cachedStoreApps || []).filter(app => `${app.name} ${app.appId}`.toLocaleLowerCase().includes(query));
+    for (const app of matches) {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'store-app-option'; button.setAttribute('role', 'option');
+      const name = document.createElement('b'); name.textContent = app.name;
+      const id = document.createElement('small'); id.textContent = app.appId;
+      button.append(name, id); button.addEventListener('click', () => chooseStoreApp(app)); root.append(button);
+    }
+    empty.hidden = matches.length > 0;
+    empty.textContent = matches.length ? '' : query ? 'Ничего не найдено.' : 'Windows не нашла установленных приложений Microsoft Store.';
+  }
+  async function openStoreAppPicker(platformKey, input) {
+    if (!localServiceReady) { toast('Выбор приложений Microsoft Store доступен в приложении D6 Studio'); return; }
+    storeAppTarget = { platformKey, input };
+    $('storeAppModal').hidden = false;
+    $('storeAppSearch').value = '';
+    $('storeAppList').replaceChildren();
+    $('storeAppEmpty').hidden = false; $('storeAppEmpty').textContent = 'Загружаю список приложений…';
+    try {
+      if (!cachedStoreApps) {
+        const response = await fetch('/api/store-apps', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-D6-Token': sessionToken }, body: '{}' });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Не удалось получить список приложений');
+        cachedStoreApps = Array.isArray(result.apps) ? result.apps : [];
+      }
+      renderStoreAppChoices(); $('storeAppSearch').focus();
+    } catch (error) {
+      closeStoreAppPicker(); toast(error.message || 'Не удалось загрузить приложения Microsoft Store');
+    }
+  }
+  function chooseStoreApp(app) {
+    if (!storeAppTarget) return;
+    const { platformKey, input } = storeAppTarget;
+    const config = readConfig() || {};
+    config[platformKey] = { appId: app.appId, name: app.name };
+    writeConfig(config); flushFields(); input.value = app.name; input.readOnly = true; updateActionHelp();
+    const key = keyData(); key.appIcon = null; key.appIconName = app.name; key.icon = '▣'; key.iconId = null; clearPackedIcon(key);
+    updateImageField(key); saveProfileNow(); renderGrid(); queueDeviceSync();
+    closeStoreAppPicker(); toast(`Выбрано: ${app.name}`);
+  }
+  function closeStoreAppPicker() { $('storeAppModal').hidden = true; storeAppTarget = null; }
   async function loadPickedAppIcon(appPath, appName, platformKey, key) {
     // Let macOS finish closing its native file picker before extracting the app's saved icon.
     await new Promise(resolve => setTimeout(resolve, 700));
@@ -1162,6 +1212,10 @@
     refreshActionUi();
   }
   function wire() {
+    $('storeAppClose').addEventListener('click', closeStoreAppPicker);
+    $('storeAppModal').addEventListener('click', event => { if (event.target.matches('[data-store-app-close]')) closeStoreAppPicker(); });
+    $('storeAppSearch').addEventListener('input', renderStoreAppChoices);
+    document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('storeAppModal').hidden) closeStoreAppPicker(); });
     document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showPage(item.dataset.page)));
     document.addEventListener('click', event => {
       const target = event.target.closest('[data-goto]');
