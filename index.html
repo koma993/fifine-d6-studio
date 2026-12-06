@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fff5f8">
+  <title>Fifine D6 Studio</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="overrides.css">
+</head>
+<body>
+  <div class="app">
+    <!-- ───────── Боковая навигация ───────── -->
+    <aside class="sidebar">
+      <a class="brand" href="#device" aria-label="Fifine D6 Studio">
+        <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+        <span><b>FIFINE</b><small>D6 STUDIO</small></span>
+      </a>
+
+      <nav class="nav" aria-label="Разделы">
+        <button class="nav-item" data-page="device" type="button">
+          <span class="nav-num">1</span>
+          <span class="nav-text"><b>Устройство</b><small id="navDeviceStatus">Не подключено</small></span>
+          <i class="nav-dot" id="navDeviceDot"></i>
+        </button>
+        <button class="nav-item" data-page="plugins" type="button">
+          <span class="nav-num">2</span>
+          <span class="nav-text"><b>Плагины</b><small id="navPluginsStatus">OBS и Discord</small></span>
+          <i class="nav-dot" id="navPluginsDot"></i>
+        </button>
+        <button class="nav-item" data-page="keys" type="button">
+          <span class="nav-num">3</span>
+          <span class="nav-text"><b>Клавиши</b><small id="navKeysStatus">Действия и картинки</small></span>
+          <i class="nav-dot" id="navKeysDot"></i>
+        </button>
+      </nav>
+
+      <div class="sidebar-mascot" aria-hidden="true">
+        <img src="/assets/hello-kitty.png" alt="">
+        <span><b>Настроим D6?</b><small>маленькие кнопки, большие планы ♡</small></span>
+        <i>✧　♡　✧</i>
+      </div>
+
+      <section class="profile-box">
+        <label class="field-label">ПРОФИЛЬ
+          <input id="profileName" value="Мой профиль" maxlength="48" aria-label="Имя профиля">
+        </label>
+        <div class="profile-actions">
+          <button class="button quiet small" id="importButton" type="button" title="Загрузить раскладку из файла .d6profile">Открыть файл…</button>
+          <button class="button quiet small" id="exportButton" type="button" title="Сохранить раскладку с картинками в файл .d6profile — его можно открыть на другом Mac или Windows">Сохранить в файл</button>
+        </div>
+        <input id="importFile" type="file" accept=".d6profile,.json,application/json" hidden>
+        <p class="save-line"><span class="saved-dot"></span><span id="saveStatus">Изменения сохраняются автоматически</span></p>
+      </section>
+      <footer class="sidebar-foot">DESKTOP <span id="appVersion">0.5.0</span></footer>
+    </aside>
+
+    <!-- ───────── Основная область ───────── -->
+    <div class="main">
+      <header class="statusbar">
+        <div class="status-pills">
+          <button class="status-pill" id="d6Pill" data-goto="device" type="button" title="Состояние подключения D6">
+            <i></i><span>D6</span><b id="d6PillText">не подключён</b>
+          </button>
+          <button class="status-pill" id="obsPill" data-goto="plugins" type="button" title="Состояние подключения OBS Studio">
+            <i></i><span>OBS</span><b id="obsPillText">не подключён</b>
+          </button>
+          <button class="status-pill" id="discordPill" data-goto="plugins" type="button" title="Discord работает через глобальные сочетания клавиш">
+            <i></i><span>Discord</span><b id="discordPillText">выключен</b>
+          </button>
+        </div>
+        <div class="apply-box">
+          <span class="apply-hint" id="applyHint">Подключи D6 — изменения будут загружаться автоматически</span>
+          <button class="button primary" id="applyButton" type="button" disabled title="Запустить синхронизацию раскладки с D6">Синхронизировать</button>
+        </div>
+      </header>
+
+      <div class="update-notice" id="updateNotice" hidden role="status">
+        <span class="update-dot" aria-hidden="true"></span>
+        <span><b>Доступно обновление</b> <span id="updateVersion"></span></span>
+        <a class="button primary update-link" id="updateLink" href="#" target="_blank" rel="noopener">Скачать</a>
+        <button class="update-dismiss" id="updateDismiss" type="button" aria-label="Скрыть уведомление">×</button>
+      </div>
+
+      <div class="service-warning" id="serviceWarning" hidden>
+        <b>Режим редактора.</b> Локальная служба D6 Studio не запущена — можно настраивать и сохранять раскладку, но подключить D6 и OBS получится только в приложении.
+      </div>
+
+      <main>
+        <!-- ═════════ 1. УСТРОЙСТВО ═════════ -->
+        <section class="page" id="page-device" data-title="Устройство">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">ШАГ 1</div>
+              <h1>Подключение D6</h1>
+                <p>Подключи пульт по USB-C. Studio подключится автоматически, а картинки и изменения будут появляться на экранчиках сами.</p>
+            </div>
+          </div>
+
+          <div class="device-layout">
+            <section class="card connect-card" id="connectCard">
+              <div class="connect-visual"><span class="connect-icon">⌁</span></div>
+              <div class="connect-body">
+                <div class="device-state"><i id="deviceDot"></i><span id="deviceLabel">FIFINE AMPLIGAME D6</span></div>
+                <h2 id="deviceDetail">Не подключён</h2>
+                <p id="connectHelp">Вставь кабель USB-C в D6 и в компьютер, затем нажми «Подключить D6».</p>
+                <div class="connect-actions">
+                  <button class="button primary big" id="connectButton" type="button">Подключить D6</button>
+                  <button class="button quiet" id="sendFromDevice" type="button" disabled title="Запустить синхронизацию раскладки с D6">Синхронизировать</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="card checklist">
+              <h3>С чего начать</h3>
+              <ol class="steps">
+                <li id="stepDevice"><span class="step-mark"></span><div><b>Подключи D6</b><small>Кнопка «Подключить D6» на этой странице</small></div></li>
+                <li id="stepObs"><span class="step-mark"></span><div><b>Подключи OBS или Discord</b><small>Необязательно · <a href="#plugins" data-goto="plugins">раздел «Плагины»</a></small></div></li>
+                <li id="stepKeys"><span class="step-mark"></span><div><b>Настрой клавиши</b><small>Выбери, что делает каждая · <a href="#keys" data-goto="keys">раздел «Клавиши»</a></small></div></li>
+                <li id="stepApply"><span class="step-mark"></span><div><b>Экранчики обновляются автоматически</b><small>После подключения и изменений</small></div></li>
+              </ol>
+            </section>
+          </div>
+
+          <section class="card rgb-panel">
+            <div class="card-title"><div class="rgb-symbol">✳</div><div><h3>Яркость и подсветка</h3><p>Применяются сразу, если D6 подключён. Сохраняются в профиле.</p></div></div>
+            <label class="brightness-row"><span><b>Яркость экранов клавиш</b><small>Насколько ярко светятся картинки</small></span><span class="range-wrap"><input type="range" id="screenBrightness" min="0" max="100" step="5" value="100"><code id="brightnessValue">100%</code></span></label>
+            <label class="toggle-row"><span><b>RGB-кольцо включено</b><small>Выключи, если подсветка не нужна</small></span><input type="checkbox" id="rgbEnabled" class="switch" checked></label>
+            <div class="rgb-controls">
+              <label class="field-label">ЭФФЕКТ<select id="rgbMode"><option value="rainbow">Радуга</option><option value="buffer">Бегущая точка</option><option value="meteor">Метеор</option><option value="circle">Круг</option><option value="solid">Постоянный цвет</option></select></label>
+              <label class="field-label">ЦВЕТ<span class="color-wrap"><input type="color" id="rgbColor" value="#7c6cff"><code id="rgbHex">#7C6CFF</code></span></label>
+              <label class="field-label">ЯРКОСТЬ КОЛЬЦА<span class="range-wrap boxed"><input type="range" id="ringBrightness" min="0" max="100" step="5" value="100"><code id="ringBrightnessValue">100%</code></span></label>
+            </div>
+            <details class="tip">
+              <summary>Кольцо не реагирует на настройки?</summary>
+              <p>Удерживай заднюю RGB-кнопку на D6 около 3 секунд, чтобы включить кольцо, затем нажми её дважды — пульт перейдёт в режим управления с компьютера (PC mode). Чтобы вернуть встроенные эффекты, снова переключи режим кнопкой на D6.</p>
+            </details>
+          </section>
+        </section>
+
+        <!-- ═════════ 2. ПЛАГИНЫ ═════════ -->
+        <section class="page" id="page-plugins" data-title="Плагины" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">ШАГ 2 · НЕОБЯЗАТЕЛЬНО</div>
+              <h1>Плагины</h1>
+              <p>Подключи приложение один раз здесь — потом его действия можно выбрать для любой клавиши в разделе «Клавиши».</p>
+            </div>
+          </div>
+
+          <div class="plugin-grid">
+            <section class="card plugin-card" id="obsIntegrationCard">
+              <div class="plugin-head">
+                <span class="plugin-logo obs">●</span>
+                <div><h2>OBS Studio</h2><p>Сцены, эфир, запись, звук</p></div>
+                <span class="plugin-badge" id="obsIntegrationStatus">Не подключён</span>
+              </div>
+              <ol class="mini-steps">
+                <li>Открой OBS → <b>Инструменты → Настройки сервера WebSocket</b>.</li>
+                <li>Включи сервер. Если там стоит пароль — нажми «Показать данные для подключения» и скопируй его.</li>
+                <li>Нажми «Подключить OBS» ниже.</li>
+              </ol>
+              <div class="obs-connect-fields">
+                <label class="field-label">АДРЕС<input id="obsHost" value="127.0.0.1" title="Если OBS на этом же компьютере, оставь 127.0.0.1"></label>
+                <label class="field-label">ПОРТ<input id="obsPort" type="number" min="1" max="65535" value="4455" title="По умолчанию 4455"></label>
+              </div>
+              <label class="field-label">ПАРОЛЬ<input id="obsPassword" type="password" autocomplete="off" placeholder="Оставь пустым, если пароля нет"></label>
+              <label class="toggle-row"><span><b>Запомнить пароль</b><small>Хранится зашифрованным только на этом компьютере. OBS будет подключаться сам при запуске.</small></span><input type="checkbox" id="obsRememberPassword" class="switch" checked></label>
+              <div class="plugin-actions">
+                <button type="button" class="button primary" id="connectObsButton">Подключить OBS</button>
+                <button type="button" class="text-button" id="obsGoKeys" data-goto="keys" hidden>Назначить на клавишу →</button>
+              </div>
+              <div class="obs-scenes" id="obsSceneList" hidden></div>
+            </section>
+
+            <section class="card plugin-card" id="discordIntegrationCard">
+              <div class="plugin-head">
+                <span class="plugin-logo discord">◍</span>
+                <div><h2>Discord</h2><p>Микрофон, звук, каналы</p></div>
+                <span class="plugin-badge" id="discordIntegrationStatus">Выключен</span>
+              </div>
+              <ol class="mini-steps">
+                <li>Открой Discord → <b>Настройки пользователя → Горячие клавиши (Keybinds)</b>.</li>
+                <li>Добавь «Вкл/выкл микрофон» на <code>Ctrl+Shift+M</code> (Mac: <code>⌘⇧M</code>) и «Вкл/выкл звук» на <code>Ctrl+Shift+D</code> (Mac: <code>⌘⇧D</code>).</li>
+                <li>Включи Discord здесь и выбери действие для клавиши.</li>
+              </ol>
+              <label class="toggle-row"><span><b>Использовать Discord</b><small>Discord не требует пароля — D6 нажимает настроенные сочетания за тебя</small></span><input type="checkbox" id="discordEnabled" class="switch"></label>
+              <div class="plugin-actions">
+                <button type="button" class="text-button" id="discordGoKeys" data-goto="keys">Назначить на клавишу →</button>
+              </div>
+            </section>
+
+            <section class="card plugin-card" id="telegramIntegrationCard">
+              <div class="plugin-head">
+                <span class="plugin-logo telegram">➤</span>
+                <div><h2>Telegram</h2><p>Сообщения от твоего аккаунта</p></div>
+                <span class="plugin-badge" id="telegramIntegrationStatus">Не подключён</span>
+              </div>
+              <ol class="mini-steps">
+                <li>На <a href="https://my.telegram.org" target="_blank">my.telegram.org</a> открой <b>API development tools</b> и создай приложение.</li>
+                <li>Введи API ID и API Hash, затем номер телефона Telegram. Код входа придёт в Telegram.</li>
+                <li>После входа выбери личный чат. Сообщения отправляются с твоего аккаунта.</li>
+                <li>Сессия хранится зашифрованной на этом компьютере; на Mac и Windows потребуется отдельный вход.</li>
+              </ol>
+              <div id="telegramCredentials">
+                <label class="field-label">API ID<input id="telegramApiId" type="text" inputmode="numeric" autocomplete="off" placeholder="Например, 12345678"></label>
+                <label class="field-label">API HASH<input id="telegramApiHash" type="password" autocomplete="off" placeholder="32 символа из my.telegram.org"></label>
+                <label class="field-label">НОМЕР ТЕЛЕФОНА<input id="telegramPhone" type="tel" autocomplete="tel" placeholder="+371…"></label>
+              </div>
+              <div class="telegram-auth-extra" id="telegramCodeStep" hidden>
+                <label class="field-label">КОД ИЗ TELEGRAM<input id="telegramCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Код подтверждения"></label>
+                <button type="button" class="button primary" id="verifyTelegramCodeButton">Подтвердить код</button>
+              </div>
+              <div class="telegram-auth-extra" id="telegramPasswordStep" hidden>
+                <label class="field-label">ПАРОЛЬ ДВУХЭТАПНОЙ ПРОВЕРКИ<input id="telegramPassword" type="password" autocomplete="current-password" placeholder="Пароль Telegram"></label>
+                <button type="button" class="button primary" id="verifyTelegramPasswordButton">Войти</button>
+              </div>
+              <div class="plugin-actions">
+                <button type="button" class="button primary" id="connectTelegramButton">Подключить аккаунт</button>
+                <button type="button" class="button quiet small" id="refreshTelegramChatsButton">Обновить список чатов</button>
+                <button type="button" class="text-button" id="disconnectTelegramButton" hidden>Отключить аккаунт</button>
+                <button type="button" class="text-button" id="telegramGoKeys" data-goto="keys">Назначить на клавишу →</button>
+              </div>
+              <div class="obs-scenes" id="telegramChatList" hidden></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ═════════ 3. КЛАВИШИ ═════════ -->
+        <section class="page" id="page-keys" data-title="Клавиши" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">ШАГ 3</div>
+              <h1>Клавиши</h1>
+              <p>Нажми на клавишу, выбери действие и оформление. Если D6 подключён, изменения сразу отправятся на него.</p>
+            </div>
+            <button id="resetButton" class="text-button danger" type="button" title="Вернуть все клавиши к примеру. Текущая раскладка будет потеряна.">Сбросить все клавиши</button>
+          </div>
+
+          <section class="panorama-panel" aria-label="Режим единого изображения">
+            <div class="panorama-copy"><b>ОДНО ИЗОБРАЖЕНИЕ НА ВЕСЬ D6</b><small>Картинка или GIF делится на 15 экранов и показывается как единое полотно.</small></div>
+            <div class="panorama-controls">
+              <label class="upload-box panorama-upload"><span class="upload-glyph">＋</span><span><b id="panoramaImageName">Выбрать картинку или GIF</b><small>Общее изображение для сетки 5 × 3</small></span><input id="panoramaImageFile" type="file" accept="image/png,image/jpeg,image/gif"></label>
+              <button type="button" class="button quiet small" id="removePanoramaImage" hidden>Убрать</button>
+              <label class="panorama-toggle"><span>Режим полотна</span><input type="checkbox" id="panoramaEnabled" class="switch"></label>
+            </div>
+            <small class="panorama-note" id="panoramaNote">Действия клавиш сохраняются; в режиме полотна индивидуальные значки временно скрыты.</small>
+          </section>
+
+          <div class="workspace">
+            <div class="deck-column">
+              <div class="device-frame">
+                <div class="device-topline"><span>FIFINE <b>AMPLIGAME D6</b></span><span class="device-dots"><i></i><i></i><i></i></span></div>
+                <div class="deck-pages" id="deckPages" aria-label="Страницы D6"></div>
+                <div class="key-grid" id="keyGrid" aria-label="Схема клавиш Fifine D6"></div>
+                <div class="device-footer"><span id="connectionHint">D6 не подключён</span><span>Нажми клавишу, чтобы настроить</span></div>
+              </div>
+              <p class="legend"><span>Точка в углу клавиши:</span><span><i class="legend-dot obs"></i> OBS</span><span><i class="legend-dot discord"></i> Discord</span></p>
+            </div>
+
+            <aside class="inspector">
+              <div class="inspector-head">
+                <span class="key-number" id="selectedNumber">01</span>
+                <div><div class="eyebrow">НАСТРОЙКА КЛАВИШИ</div><h2 id="selectedTitle">Клавиша 1</h2></div>
+              </div>
+
+              <div class="tabs" role="tablist">
+                <button type="button" class="tab active" data-tab="action" role="tab">Действие</button>
+                <button type="button" class="tab" data-tab="look" role="tab">Внешний вид</button>
+              </div>
+
+              <div class="form-scroll">
+                <!-- Действие -->
+                <div class="tab-panel" data-panel="action">
+                  <label class="field-label">ЧТО ДЕЛАТЬ ПРИ НАЖАТИИ
+                    <select id="actionType">
+                      <optgroup label="Основное">
+                        <option value="hotkey">Нажать сочетание клавиш</option>
+                        <option value="url">Открыть ссылку</option>
+                        <option value="app">Запустить приложение</option>
+                        <option value="media">Управление медиа</option>
+                        <option value="page">Перейти на страницу</option>
+                      </optgroup>
+                      <optgroup label="Плагины">
+                        <option value="obs">OBS Studio</option>
+                        <option value="discord">Discord</option>
+                        <option value="telegram">Telegram · отправить сообщение</option>
+                      </optgroup>
+                      <optgroup label="Для опытных">
+                        <option value="command">Команда или скрипт</option>
+                        <option value="macro">Последовательность действий (макрос)</option>
+                        <option value="http">HTTP-запрос</option>
+                        <option value="plugin">Свой плагин</option>
+                      </optgroup>
+                    </select>
+                  </label>
+
+                  <section class="obs-connect-panel" id="obsScenePickerPanel" hidden>
+                    <div class="obs-connect-heading"><b>OBS Studio</b><span id="obsConnectionStatus">Не подключён</span></div>
+                    <div class="obs-offline" id="obsOffline" hidden>
+                      <p>Чтобы выбрать сцену из списка, сначала подключи OBS.</p>
+                      <button type="button" class="button quiet small" data-goto="plugins">Подключить OBS в «Плагинах»</button>
+                    </div>
+                    <label class="field-label">ЧТО СДЕЛАТЬ В OBS
+                      <select id="obsActionSelect">
+                        <option value="SetCurrentProgramScene">Переключить на сцену</option>
+                        <option value="ToggleStream">Начать / остановить эфир</option>
+                        <option value="ToggleRecord">Начать / остановить запись</option>
+                        <option value="ToggleRecordPause">Пауза записи</option>
+                        <option value="ToggleInputMute">Выключить / включить звук источника</option>
+                        <option value="ToggleReplayBuffer">Вкл. / выкл. буфер повтора</option>
+                        <option value="SaveReplayBuffer">Сохранить повтор</option>
+                        <option value="ToggleVirtualCam">Вкл. / выкл. виртуальную камеру</option>
+                        <option value="custom">Другое (настроить в JSON)</option>
+                      </select>
+                    </label>
+                    <label class="field-label" id="obsSceneRow">СЦЕНА<select id="obsSceneSelect" disabled><option value="">Сначала подключи OBS</option></select></label>
+                    <label class="field-label" id="obsInputRow" hidden>ИСТОЧНИК ЗВУКА<input id="obsInputName" placeholder="Например, Mic/Aux"><small class="hint">Точное имя из микшера звука OBS</small></label>
+                  </section>
+
+                  <div id="actionForm" class="action-form"></div>
+                  <div class="action-shortcuts" id="actionPresets" aria-label="Готовые варианты"></div>
+                  <div class="action-help" id="actionHelp"></div>
+
+                  <details class="advanced-action" id="advancedAction"><summary>Дополнительно: параметры в JSON</summary>
+                    <label class="field-label">JSON<textarea id="actionConfig" rows="6" spellcheck="false"></textarea></label>
+                  </details>
+                </div>
+
+                <!-- Внешний вид -->
+                <div class="tab-panel" data-panel="look" hidden>
+                  <label class="field-label">НАЗВАНИЕ<input id="keyLabel" maxlength="32" placeholder="Например, Микрофон"><small class="hint">Видно только в приложении</small></label>
+                  <label class="field-label">ПОДПИСЬ НА КЛАВИШЕ<input id="keyCaption" maxlength="18" placeholder="Например, MIC"><small class="hint">Короткий текст внизу экрана клавиши, до 18 символов</small></label>
+                  <div class="two-fields">
+                    <label class="field-label">ЗНАЧОК<input id="keyIcon" maxlength="4" placeholder="⌘" class="icon-input" title="Любой символ или эмодзи"><small class="hint">Введи свой символ, чтобы заменить иконку программы</small></label>
+                    <label class="field-label">ЦВЕТ<span class="color-wrap full"><input type="color" id="keyColor" value="#6b63f6"><code id="keyHex">#6B63F6</code></span></label>
+                  </div>
+                  <section class="icon-library" aria-label="Библиотека иконок">
+                    <div class="icon-library-heading"><b>БИБЛИОТЕКА ИКОНОК</b><small>Наведи для предпросмотра · нажми, чтобы выбрать</small></div>
+                    <div class="icon-pack-import"><button type="button" class="button quiet small" id="importIconPackButton">＋ Импортировать .streamDeckIconPack</button><input id="iconPackFile" type="file" accept=".streamDeckIconPack,application/zip" hidden><small id="iconPackStatus">Паки сохраняются в приложении и доступны после перезапуска</small></div>
+                    <input id="iconSearch" class="icon-search" type="search" placeholder="Поиск по названию и тегам" autocomplete="off" aria-label="Поиск иконок">
+                    <div class="icon-categories" id="iconCategories" role="group" aria-label="Категории иконок"></div>
+                    <div class="icon-gallery" id="iconGallery" role="group" aria-label="Готовые иконки"></div>
+                  </section>
+                  <label class="field-label">РАЗМЕР ИКОНКИ<span class="range-wrap boxed"><input type="range" id="iconSize" min="50" max="150" step="5" value="100"><code id="iconSizeValue">100%</code></span><small class="hint">Меняет размер символа и иконки выбранной программы</small></label>
+                  <label class="field-label">ЗАКРУГЛЕНИЕ ИКОНКИ<span class="range-wrap boxed"><input type="range" id="iconRadius" min="0" max="50" step="2" value="22"><code id="iconRadiusValue">22%</code></span><small class="hint">Для иконки выбранной программы</small></label>
+                  <div class="field-label">КАРТИНКА
+                    <label class="upload-box"><span class="upload-glyph">＋</span><span><b id="imageName">Добавить картинку</b><small>Картинка заменит значок программы, символ выше тоже можно настроить</small></span><input id="imageFile" type="file" accept="image/*"></label>
+                    <div class="image-transform-tools" aria-label="Поворот и отражение картинки">
+                      <button type="button" class="image-transform-button" id="rotateImageLeft" title="Повернуть влево на 90°">↶ <span>90°</span></button>
+                      <button type="button" class="image-transform-button" id="rotateImageRight" title="Повернуть вправо на 90°">↻ <span>90°</span></button>
+                      <button type="button" class="image-transform-button" id="flipImageHorizontal" title="Отразить по горизонтали">↔ <span>Отразить</span></button>
+                      <button type="button" class="image-transform-button" id="flipImageVertical" title="Отразить по вертикали">↕ <span>Отразить</span></button>
+                    </div>
+                    <small class="hint" id="imageTransformValue">Поворот: 0°</small>
+                    <button type="button" class="text-button left" id="removeImage" hidden>Убрать картинку</button>
+                    <button type="button" class="text-button left" id="restoreAppIcon" hidden>Вернуть иконку программы</button>
+                  </div>
+                  <label class="toggle-row"><span><b>Подкрашивать цветом</b><small>Цвет ложится поверх фона и картинки</small></span><input type="checkbox" id="accentEnabled" class="switch" checked></label>
+                </div>
+              </div>
+              <div class="inspector-foot"><span>Сохраняется автоматически и синхронизируется с подключённым D6.</span></div>
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <div class="icon-hover-preview" id="iconHoverPreview" aria-hidden="true"><img id="iconHoverImage" alt=""><small id="iconHoverLabel"></small></div>
+  <script src="app.js"></script>
+</body>
+</html>
