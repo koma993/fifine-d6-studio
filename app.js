@@ -164,6 +164,23 @@
   let lastAppliedFingerprint = '';
   let autoSyncTimer = null;
   let autoSyncPending = false;
+  // What each of the 15 screens currently shows, so only changed screens are re-sent.
+  const KEY_TO_SCREEN = [11,12,13,14,15,6,7,8,9,10,1,2,3,4,5];
+  let sentScreens = new Array(15).fill(null);
+  let lastScreenBytes = new Array(15).fill(null);
+  let lastSentBrightness = null;
+  const keyJpegCache = new Map();
+  function resetDeviceScreenState() {
+    sentScreens = new Array(15).fill(null);
+    lastScreenBytes = new Array(15).fill(null);
+    lastSentBrightness = null;
+    lastAppliedFingerprint = '';
+  }
+  function sameBytes(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
   let activeTab = 'action';
   let installedIconPacks = [];
 
@@ -207,7 +224,7 @@
     merged.pages = Array.isArray(raw.pages) ? raw.pages.filter(page => page && typeof page === 'object').slice(0, 20).map((page, index) => ({ id: String(page.id || `page-${index + 1}`), name: String(page.name || `Страница ${index + 1}`).slice(0, 32), keys: normalizeKeys(page.keys) })) : [];
     if (!merged.pages.length) merged.pages = [{ id: 'page-1', name: 'Страница 1', keys: structuredClone(merged.keys) }];
     merged.activePageId = merged.pages.some(page => page.id === raw.activePageId) ? raw.activePageId : merged.pages[0].id;
-    merged.keys = structuredClone(merged.pages.find(page => page.id === merged.activePageId).keys);
+    merged.keys = merged.pages.find(page => page.id === merged.activePageId).keys;
     merged.format = 'fifine-d6-profile'; merged.version = VERSION;
     return merged;
   }
@@ -223,13 +240,35 @@
     try { return normalizeProfile(JSON.parse(localStorage.getItem(STORAGE_KEY))); }
     catch { return freshProfile(); }
   }
-  function deviceVisualFingerprint(keys = profile.keys, wallpaper = profile.wallpaper) {
-    return JSON.stringify({ wallpaper: wallpaper || null, keys: Array.from({ length: 15 }, (_, i) => {
-      const key = keys[String(i + 1)] || {};
-      return [key.caption || '', key.icon || '', key.iconId || '', key.iconImage || null, key.iconSize ?? 100, key.iconRadius ?? 22, key.color || '', key.image || null, key.imageTransform || null, key.appIcon || null, key.accentEnabled !== false];
-    }) });
+  // Long image sources (data: URLs) are replaced by short stable ids, so
+  // fingerprints stay cheap even when a key carries a large embedded picture.
+  const sourceIds = new Map();
+  let nextSourceId = 1;
+  function sourceId(value) {
+    if (!value || typeof value !== 'string') return value || null;
+    if (value.length < 160) return value;
+    let id = sourceIds.get(value);
+    if (!id) {
+      if (sourceIds.size > 400) sourceIds.clear();
+      id = `#src${nextSourceId++}`; sourceIds.set(value, id);
+    }
+    return id;
   }
-  function queueDeviceSync(delay = 550) {
+  function keyVisualFingerprint(key = {}) {
+    const t = key.imageTransform || {};
+    return JSON.stringify([key.caption || '', key.icon || '', key.iconId || '', sourceId(key.iconImage), key.iconSize ?? 100, key.iconRadius ?? 22, key.color || '', sourceId(key.image), Number(t.rotation) || 0, !!t.flipX, !!t.flipY, sourceId(key.appIcon), key.accentEnabled !== false]);
+  }
+  function panoramaFingerprint(wallpaper = profile.wallpaper) {
+    return wallpaper?.enabled && wallpaper.image ? `pano:${sourceId(wallpaper.image)}` : '';
+  }
+  function screenFingerprints(keys = profile.keys, wallpaper = profile.wallpaper) {
+    const pano = panoramaFingerprint(wallpaper);
+    return Array.from({ length: 15 }, (_, i) => pano ? `${pano}:${i}` : keyVisualFingerprint(keys[String(i + 1)]));
+  }
+  function deviceVisualFingerprint(keys = profile.keys, wallpaper = profile.wallpaper) {
+    return screenFingerprints(keys, wallpaper).join('|');
+  }
+  function queueDeviceSync(delay = 300) {
     if (!d6Device) return;
     if (!isApplyingProfile && deviceVisualFingerprint() === lastAppliedFingerprint) { autoSyncPending = false; return; }
     autoSyncPending = true;
@@ -253,8 +292,10 @@
   }
   function persistCurrentDeckPage() {
     if (!profile.pages?.length) return;
+    // The active page shares its keys object with profile.keys, so edits land
+    // in the page directly and no deep copy is needed on every save.
     const active = profile.pages.find(page => page.id === profile.activePageId);
-    if (active) active.keys = structuredClone(profile.keys);
+    if (active && active.keys !== profile.keys) active.keys = profile.keys;
   }
   function renderDeckPages() {
     const bar = $('deckPages'); if (!bar) return;
@@ -275,18 +316,22 @@
     if (dirty && !flushFields()) return;
     persistCurrentDeckPage();
     const page = profile.pages.find(item => item.id === id); if (!page || page.id === profile.activePageId) return;
-    profile.activePageId = page.id; profile.keys = structuredClone(page.keys); selected = 1;
-    fillInspector(); renderGrid(); renderDeckPages(); saveProfileNow(); queueDeviceSync(60);
+    profile.activePageId = page.id; profile.keys = page.keys; selected = 1;
+    fillInspector(); renderGrid(); renderDeckPages(); scheduleIdleSave(); queueDeviceSync(0);
     toast(`Открыта ${page.name}`);
   }
-  function queueSave() {
+  // Writing the whole profile to localStorage is the most expensive thing the
+  // editor does, so it runs once typing pauses and only when the browser is idle.
+  const idle = window.requestIdleCallback ? (fn) => requestIdleCallback(fn, { timeout: 1200 }) : (fn) => setTimeout(fn, 0);
+  function scheduleIdleSave(delay = 0) {
     dirty = true;
-    $('saveStatus').textContent = 'Сохраняю…';
     clearTimeout(queueSave.timer);
-    queueSave.timer = setTimeout(() => {
-      saveProfileNow();
-      renderGrid(); updateStatus();
-    }, 350);
+    queueSave.timer = setTimeout(() => idle(() => { if (dirty) { saveProfileNow(); updateStatus(); } }), delay);
+  }
+  function queueSave() {
+    if (!dirty) $('saveStatus').textContent = 'Сохраняю…';
+    scheduleIdleSave(500);
+    renderGrid();
     queueDeviceSync();
   }
   function toast(message) {
@@ -430,7 +475,7 @@
       const saved = await uploadImageAsset(await (await fetch(key.image)).blob(), key.imageName || 'key-image'); key.image = saved.image;
     }
     const activePage = profile.pages?.find(page => page.id === profile.activePageId);
-    if (activePage) profile.keys = structuredClone(activePage.keys);
+    if (activePage) profile.keys = activePage.keys;
     saveProfileNow();
   }
   async function selectPackIcon(pack, icon) {
@@ -439,7 +484,7 @@
       const key = keyData(); key.iconImage = data; key.iconImageName = icon.name; key.iconImagePackId = pack.id; key.iconImageFile = icon.file;
       if (!key.image) key.imageTransform = { rotation: 0, flipX: false, flipY: false };
       key.icon = ''; key.iconId = null; $('keyIcon').value = '';
-      updateImageField(key); updateImageTransformControls(key); renderGrid(); renderIconLibrary(); queueSave();
+      updateImageField(key); updateImageTransformControls(key); renderGrid(); updateIconSelection(); queueSave();
       toast(`Иконка «${icon.name}» добавлена на клавишу`);
     } catch (error) { toast(error.message || 'Не удалось добавить иконку'); }
   }
@@ -450,7 +495,7 @@
       key.imagePackId = pack.id; key.imagePackFile = icon.file;
       key.imageTransform = { rotation: 0, flipX: false, flipY: false };
       key.icon = ''; key.iconId = null; clearPackedIcon(key); $('keyIcon').value = '';
-      updateImageField(key); updateImageTransformControls(key); renderGrid(); renderIconLibrary(); queueSave();
+      updateImageField(key); updateImageTransformControls(key); renderGrid(); updateIconSelection(); queueSave();
       toast(`Картинка «${key.imageName}» добавлена на клавишу`);
     } catch (error) { toast(error.message || 'Не удалось добавить картинку'); }
   }
@@ -502,82 +547,159 @@
     if (!preview) return;
     preview.classList.remove('show'); preview.setAttribute('aria-hidden', 'true');
   }
+  // The gallery can hold thousands of pack icons, so it is rebuilt only when the
+  // search, category or installed packs change. Selecting a key just moves the
+  // highlight (updateIconSelection), and all clicks/hover use one delegated listener.
+  function findPackIcon(packId, file) {
+    const pack = installedIconPacks.find(item => item.id === packId);
+    return { pack, icon: pack?.icons.find(item => item.file === file) };
+  }
+  function updateIconSelection() {
+    const gallery = $('iconGallery'); if (!gallery) return;
+    const key = keyData();
+    gallery.querySelector('.icon-choice.selected')?.classList.remove('selected');
+    let match = null;
+    if (key.iconId) match = gallery.querySelector(`.icon-choice[data-icon-id="${CSS.escape(key.iconId)}"]`);
+    else {
+      const packId = key.iconImagePackId || key.imagePackId, file = key.iconImageFile || key.imagePackFile;
+      if (packId && file) match = gallery.querySelector(`.icon-choice[data-pack="${CSS.escape(packId)}"][data-file="${CSS.escape(file)}"]`);
+    }
+    match?.classList.add('selected');
+  }
   function renderIconLibrary() {
     const categoryRoot = $('iconCategories'), gallery = $('iconGallery');
     if (!categoryRoot || !gallery) return;
     const query = ($('iconSearch')?.value || '').trim().toLocaleLowerCase();
     const matchesSearch = (...values) => !query || values.flat().filter(Boolean).join(' ').toLocaleLowerCase().includes(query);
-    categoryRoot.replaceChildren();
     const categories = [...iconCategories, ...installedIconPacks.map(pack => `pack:${pack.id}`)];
     if (!categories.includes(activeIconCategory)) activeIconCategory = 'Все';
+    const chips = document.createDocumentFragment();
     for (const category of categories) {
       const pack = category.startsWith('pack:') ? installedIconPacks.find(item => item.id === category.slice(5)) : null;
       const label = pack?.name || category;
       const chip = document.createElement('button'); chip.type = 'button'; chip.className = `icon-category${activeIconCategory === category ? ' active' : ''}`; chip.textContent = label;
+      chip.dataset.category = category;
       if (pack?.author) chip.title = `${pack.name} — ${pack.author}`;
-      chip.addEventListener('click', () => { activeIconCategory = category; renderIconLibrary(); });
-      categoryRoot.append(chip);
+      chips.append(chip);
     }
-    gallery.replaceChildren();
+    categoryRoot.replaceChildren(chips);
+    const items = document.createDocumentFragment();
     const builtInVisible = !!query || activeIconCategory === 'Все' || activeIconCategory === 'Встроенные' || iconCategories.includes(activeIconCategory);
     for (const item of builtInVisible ? iconLibrary.filter(icon => (!!query || activeIconCategory === 'Все' || activeIconCategory === 'Встроенные' || icon[2] === activeIconCategory) && matchesSearch(icon[1], icon[2])) : []) {
       const button = document.createElement('button'); button.type = 'button';
-      button.className = `icon-choice${keyData().iconId === item[0] ? ' selected' : ''}`;
+      button.className = 'icon-choice';
+      button.dataset.iconId = item[0];
       button.title = item[1]; button.setAttribute('aria-label', item[1]);
       button.innerHTML = `${iconMarkup(item[0])}<small>${item[1]}</small>`;
-      const previewSource = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(iconMarkup(item[0], '#9f486c'))}`;
-      button.addEventListener('mouseenter', () => showIconHoverPreview(previewSource, item[1], button));
-      button.addEventListener('mouseleave', hideIconHoverPreview);
-      button.addEventListener('focus', () => showIconHoverPreview(previewSource, item[1], button));
-      button.addEventListener('blur', hideIconHoverPreview);
-      button.addEventListener('click', () => {
-        const key = keyData(); clearPackedIcon(key); key.iconId = item[0]; key.icon = '';
-        $('keyIcon').value = ''; updateImageField(key); updateImageTransformControls(key); renderGrid(); renderIconLibrary(); queueSave();
-      });
-      gallery.append(button);
+      items.append(button);
     }
     for (const pack of installedIconPacks.filter(item => !!query || activeIconCategory === 'Все' || activeIconCategory === `pack:${item.id}`)) {
       for (const icon of pack.icons.filter(item => matchesSearch(item.name, item.file, item.tags, pack.name, pack.author))) {
         const card = document.createElement('div'); card.className = 'pack-icon-card';
         const button = document.createElement('button'); button.type = 'button';
-        const key = keyData();
-        button.className = `icon-choice pack-icon-choice${(key.iconImagePackId === pack.id && key.iconImageFile === icon.file) || (key.imagePackId === pack.id && key.imagePackFile === icon.file) ? ' selected' : ''}`;
+        button.className = 'icon-choice pack-icon-choice';
+        button.dataset.pack = pack.id; button.dataset.file = icon.file;
         button.title = `${icon.name}${icon.tags?.length ? ` · ${icon.tags.slice(0, 5).join(', ')}` : ''}`;
         button.setAttribute('aria-label', icon.name);
-        const image = document.createElement('img'); image.loading = 'lazy'; image.alt = ''; image.src = `/api/icon-packs/asset/${pack.id}/${encodeURIComponent(icon.file)}`;
+        const image = document.createElement('img'); image.loading = 'lazy'; image.decoding = 'async'; image.alt = ''; image.src = `/api/icon-packs/asset/${pack.id}/${encodeURIComponent(icon.file)}`;
         const label = document.createElement('small'); label.textContent = icon.name;
-        button.append(image, label); button.addEventListener('click', () => void selectPackIcon(pack, icon));
-        card.addEventListener('mouseenter', () => showIconHoverPreview(image.src, icon.name, card));
-        card.addEventListener('mouseleave', hideIconHoverPreview);
-        button.addEventListener('focus', () => showIconHoverPreview(image.src, icon.name, card));
-        button.addEventListener('blur', hideIconHoverPreview);
+        button.append(image, label);
         const imageButton = document.createElement('button'); imageButton.type = 'button'; imageButton.className = 'pack-icon-as-image';
         imageButton.textContent = 'Как картинку'; imageButton.title = `Использовать «${icon.name}» как картинку на всю клавишу`;
         imageButton.setAttribute('aria-label', imageButton.title);
-        imageButton.addEventListener('click', event => { event.stopPropagation(); void selectPackIconAsImage(pack, icon); });
-        card.append(button, imageButton); gallery.append(card);
+        card.append(button, imageButton); items.append(card);
       }
     }
-    if (!gallery.childElementCount) {
-      const empty = document.createElement('small'); empty.className = 'icon-search-empty'; empty.textContent = query ? 'Ничего не найдено' : 'В этой категории пока нет иконок'; gallery.append(empty);
+    if (!items.childElementCount) {
+      const empty = document.createElement('small'); empty.className = 'icon-search-empty'; empty.textContent = query ? 'Ничего не найдено' : 'В этой категории пока нет иконок'; items.append(empty);
     }
+    hideIconHoverPreview();
+    gallery.replaceChildren(items);
+    updateIconSelection();
   }
+  function iconPreviewFor(element) {
+    const choice = element.closest('.pack-icon-card')?.querySelector('.icon-choice') || element.closest('.icon-choice');
+    if (!choice) return null;
+    if (choice.dataset.iconId) {
+      const item = iconLibrary.find(icon => icon[0] === choice.dataset.iconId);
+      return item ? { source: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(iconMarkup(item[0], '#9f486c'))}`, label: item[1], anchor: choice } : null;
+    }
+    const image = choice.querySelector('img');
+    return image ? { source: image.src, label: choice.getAttribute('aria-label'), anchor: choice.closest('.pack-icon-card') || choice } : null;
+  }
+  function wireIconLibrary() {
+    const gallery = $('iconGallery'), categoryRoot = $('iconCategories');
+    if (!gallery || !categoryRoot) return;
+    categoryRoot.addEventListener('click', event => {
+      const chip = event.target.closest('[data-category]'); if (!chip) return;
+      activeIconCategory = chip.dataset.category; renderIconLibrary();
+    });
+    gallery.addEventListener('click', event => {
+      const asImage = event.target.closest('.pack-icon-as-image');
+      if (asImage) {
+        const choice = asImage.closest('.pack-icon-card')?.querySelector('.icon-choice');
+        const { pack, icon } = findPackIcon(choice?.dataset.pack, choice?.dataset.file);
+        if (pack && icon) void selectPackIconAsImage(pack, icon);
+        return;
+      }
+      const choice = event.target.closest('.icon-choice'); if (!choice) return;
+      if (choice.dataset.iconId) {
+        const key = keyData(); clearPackedIcon(key); key.iconId = choice.dataset.iconId; key.icon = '';
+        $('keyIcon').value = ''; updateImageField(key); updateImageTransformControls(key); renderGrid(); updateIconSelection(); queueSave();
+        return;
+      }
+      const { pack, icon } = findPackIcon(choice.dataset.pack, choice.dataset.file);
+      if (pack && icon) void selectPackIcon(pack, icon);
+    });
+    let hovered = null;
+    const show = event => {
+      const preview = iconPreviewFor(event.target);
+      if (!preview) { hovered = null; hideIconHoverPreview(); return; }
+      if (preview.anchor === hovered) return;
+      hovered = preview.anchor; showIconHoverPreview(preview.source, preview.label, preview.anchor);
+    };
+    gallery.addEventListener('pointerover', show);
+    gallery.addEventListener('focusin', show);
+    gallery.addEventListener('pointerleave', () => { hovered = null; hideIconHoverPreview(); });
+    gallery.addEventListener('focusout', () => { hovered = null; hideIconHoverPreview(); });
+    gallery.addEventListener('scroll', () => { hovered = null; hideIconHoverPreview(); }, { passive: true });
+  }
+  // The grid is redrawn at most once per animation frame, and only tiles whose
+  // look actually changed are touched; typing a caption updates one tile.
+  let gridFrame = 0;
   function renderGrid() {
+    if (gridFrame) return;
+    gridFrame = requestAnimationFrame(() => { gridFrame = 0; renderGridNow(); });
+  }
+  function renderGridNow() {
     const grid = $('keyGrid'), panorama = profile.wallpaper?.enabled && profile.wallpaper?.image;
-    grid.classList.toggle('panorama-mode', !!panorama); grid.replaceChildren();
+    grid.classList.toggle('panorama-mode', !!panorama);
+    if (grid.childElementCount !== 15 || !grid.firstElementChild?._d6Index) {
+      grid.replaceChildren();
+      for (let i = 1; i <= 15; i++) {
+        const btn = document.createElement('button'); btn.type = 'button'; btn._d6Index = i;
+        btn.addEventListener('click', () => selectKey(i));
+        grid.append(btn);
+      }
+    }
     const dimensions = panorama ? loadPanoramaDimensions(profile.wallpaper.image) : null;
     const ratio = dimensions ? dimensions.width / dimensions.height : 5 / 3;
     const renderedHeight = ratio >= 5 / 3 ? 3 : 5 / ratio;
     const renderedWidth = ratio >= 5 / 3 ? ratio * 3 : 5;
     const overflowX = Math.max(0, renderedWidth - 5) / 2, overflowY = Math.max(0, renderedHeight - 3) / 2;
+    const buttons = grid.children;
     for (let i = 1; i <= 15; i++) {
-      const key = profile.keys[String(i)], btn = document.createElement('button');
-      const appIcon = usesAppIcon(key);
-      btn.className = `deck-key${i === selected ? ' selected' : ''}${(key.image || panorama) ? ' has-image' : ''}${panorama ? ' panorama-tile' : ''}${appIcon ? ' has-app-icon' : ''}${iconLibrary.some(icon => icon[0] === key.iconId) ? ' has-library-icon' : ''}${key.iconImage ? ' has-custom-icon' : ''}${key.accentEnabled === false ? ' no-accent' : ''}`;
-      btn.type = 'button';
+      const key = profile.keys[String(i)], btn = buttons[i - 1];
       const type = key.action?.type;
+      const signature = `${i === selected}|${panorama ? `${sourceId(profile.wallpaper.image)}|${renderedWidth}|${renderedHeight}` : ''}|${keyVisualFingerprint(key)}|${type}|${key.label}`;
+      if (btn._d6Signature === signature) continue;
+      btn._d6Signature = signature;
+      const appIcon = usesAppIcon(key);
+      const libraryIcon = iconLibrary.some(icon => icon[0] === key.iconId);
+      btn.className = `deck-key${i === selected ? ' selected' : ''}${(key.image || panorama) ? ' has-image' : ''}${panorama ? ' panorama-tile' : ''}${appIcon ? ' has-app-icon' : ''}${libraryIcon ? ' has-library-icon' : ''}${key.iconImage ? ' has-custom-icon' : ''}${key.accentEnabled === false ? ' no-accent' : ''}`;
       btn.setAttribute('aria-label', `Клавиша ${i}: ${key.label || 'без названия'}`);
       btn.title = `${key.label || `Клавиша ${i}`} — ${actionTitle(type)}`;
+      btn.style.cssText = '';
       btn.style.setProperty('--accent', key.color || colors[(i - 1) % colors.length]);
       const iconScale = Math.max(50, Math.min(150, Number(key.iconSize ?? 100))) / 100;
       btn.style.setProperty('--icon-font-size', `calc(clamp(18px, 2vw, 27px) * ${iconScale})`);
@@ -595,11 +717,9 @@
       if (key.iconImage) btn.style.setProperty('--custom-icon', `url("${key.iconImage}")`);
       btn.innerHTML = `<span class="tile-wash"></span><span class="key-icon"></span><span class="key-caption"></span>`;
       if (type === 'obs' || type === 'discord') { const dot = document.createElement('span'); dot.className = `key-kind ${type}`; btn.append(dot); }
-      if (iconLibrary.some(icon => icon[0] === key.iconId)) btn.querySelector('.key-icon').innerHTML = iconMarkup(key.iconId);
+      if (libraryIcon) btn.querySelector('.key-icon').innerHTML = iconMarkup(key.iconId);
       else btn.querySelector('.key-icon').textContent = key.icon || (key.appIcon || key.iconImage ? '' : '＋');
       btn.querySelector('.key-caption').textContent = key.caption || (type ? actionName(type) : '');
-      btn.addEventListener('click', () => selectKey(i));
-      grid.append(btn);
     }
   }
   function loadPanoramaDimensions(source) {
@@ -628,7 +748,7 @@
     $('keyColor').value = validColor(k.color) ? k.color : colors[(selected - 1) % colors.length];
     $('keyHex').textContent = $('keyColor').value.toUpperCase();
     $('keyIcon').value = k.icon || '';
-    renderIconLibrary();
+    updateIconSelection();
     $('iconSize').value = k.iconSize ?? 100;
     $('iconSizeValue').textContent = `${$('iconSize').value}%`;
     $('iconRadius').value = k.iconRadius ?? 22;
@@ -1051,11 +1171,17 @@
     renderGrid(); queueSave(); return true;
   }
   function setRgbFromInputs() {
+    const animated = rgb => !(rgb.mode === 'solid' || rgb.enabled === false || Number(rgb.brightness) <= 0);
+    const wasAnimated = animated(profile.rgb || {});
     profile.rgb = { enabled: $('rgbEnabled').checked, mode: $('rgbMode').value, color: $('rgbColor').value, brightness: Number($('ringBrightness').value) };
     profile.device.brightness = Number($('screenBrightness').value);
     $('ringBrightnessValue').textContent = `${profile.rgb.brightness}%`;
     queueSave();
-    if (d6Device) startRgbAnimation();
+    if (!d6Device) return;
+    // A running animation reads profile.rgb on every frame, so colour and
+    // brightness changes need no restart; static modes send one coalesced frame.
+    if (animated(profile.rgb) !== wasAnimated || (animated(profile.rgb) && !rgbAnimationTimer)) startRgbAnimation();
+    else if (!animated(profile.rgb)) requestRgbFrame();
   }
   function fillRgb() {
     const rgb = profile.rgb || {};
@@ -1103,7 +1229,8 @@
       for (const page of imported.pages || []) for (const key of Object.values(page.keys || {})) {
         if (/^data:image\//i.test(key.image || '')) key.image = (await uploadImageAsset(await (await fetch(key.image)).blob(), key.imageName || 'key-image')).image;
       }
-      imported.pages?.forEach(page => { if (page.id === imported.activePageId) page.keys = structuredClone(imported.keys); });
+      const importedActive = imported.pages?.find(page => page.id === imported.activePageId);
+      if (importedActive) imported.keys = importedActive.keys;
       profile = imported; selected = 1;
       $('profileName').value = profile.meta.name || 'Мой профиль';
       fillRgb(); fillInspector(); renderGrid(); renderDeckPages(); queueSave();
@@ -1258,7 +1385,7 @@
     ['keyLabel', 'keyCaption', 'keyIcon'].forEach(id => $(id).addEventListener('input', () => {
       if (id === 'keyIcon') { keyData().iconId = null; clearPackedIcon(keyData()); }
       flushFields();
-      if (id === 'keyIcon') { updateImageField(keyData()); renderIconLibrary(); }
+      if (id === 'keyIcon') { updateImageField(keyData()); updateIconSelection(); }
     }));
     $('accentEnabled').addEventListener('change', flushFields);
     $('keyColor').addEventListener('input', flushFields);
@@ -1316,13 +1443,14 @@
       setRgbFromInputs();
       if (id === 'ringBrightness') $('ringBrightnessValue').textContent = `${$('ringBrightness').value}%`;
     }));
-    $('screenBrightness').addEventListener('change', () => { if (d6Device) sendBrightness(Number($('screenBrightness').value)).catch(showDeviceError); });
+    $('screenBrightness').addEventListener('change', () => { if (!d6Device) return; const value = Number($('screenBrightness').value); sendBrightness(value).then(() => { lastSentBrightness = value; }).catch(showDeviceError); });
     $('exportButton').addEventListener('click', downloadProfile);
     $('importButton').addEventListener('click', () => $('importFile').click());
     $('importFile').addEventListener('change', e => { const f = e.target.files?.[0]; if (f) importProfile(f); e.target.value = ''; });
     $('importIconPackButton').addEventListener('click', () => $('iconPackFile').click());
     $('iconPackFile').addEventListener('change', e => { const file = e.target.files?.[0]; if (file) void importStreamDeckIconPack(file); e.target.value = ''; });
-    $('iconSearch').addEventListener('input', renderIconLibrary);
+    $('iconSearch').addEventListener('input', () => { clearTimeout(wire.iconSearchTimer); wire.iconSearchTimer = setTimeout(renderIconLibrary, 120); });
+    wireIconLibrary();
     $('panoramaEnabled').addEventListener('change', () => {
       if (dirty && !flushFields()) { updatePanoramaControls(); return; }
       if ($('panoramaEnabled').checked && !profile.wallpaper.image) { toast('Сначала выбери общее изображение'); updatePanoramaControls(); return; }
@@ -1354,8 +1482,8 @@
       selected = 1; $('profileName').value = profile.meta.name; fillRgb(); fillInspector(); renderGrid(); queueSave(); toast('Клавиши сброшены к примеру');
     });
     $('connectButton').addEventListener('click', connectDevice);
-    $('applyButton').addEventListener('click', applyProfileToDevice);
-    $('sendFromDevice').addEventListener('click', applyProfileToDevice);
+    $('applyButton').addEventListener('click', () => applyProfileToDevice({ force: true }));
+    $('sendFromDevice').addEventListener('click', () => applyProfileToDevice({ force: true }));
     window.addEventListener('beforeunload', () => { if (!dirty) return; try { localStorage.setItem(STORAGE_KEY, JSON.stringify(profile)); } catch {} });
   }
   function setDeviceState(kind, detail) {
@@ -1441,24 +1569,30 @@
     colors.forEach((color, i) => report.set(color, 6 + i * 3));
     await sendFrame(report);
   }
+  // Coalesce static RGB updates: dragging a slider fires dozens of events per
+  // second, but only the latest colour needs to reach the ring.
+  let rgbFrameQueued = false;
+  function requestRgbFrame() {
+    if (!d6Device || isApplyingProfile) return;
+    if (rgbFramePending) { rgbFrameQueued = true; return; }
+    rgbFramePending = true;
+    sendRgbFrame(Date.now()).catch(showDeviceError).finally(() => {
+      rgbFramePending = false;
+      if (rgbFrameQueued) { rgbFrameQueued = false; requestRgbFrame(); }
+    });
+  }
   function startRgbAnimation() {
     clearInterval(rgbAnimationTimer);
     rgbAnimationTimer = null;
     if (!d6Device) return;
     const mode = profile.rgb?.mode || 'rainbow';
-    if (mode === 'solid' || profile.rgb?.enabled === false) {
-      if (!isApplyingProfile) sendRgbFrame(Date.now()).catch(showDeviceError);
-      return;
-    }
-    let last = 0;
+    if (mode === 'solid' || profile.rgb?.enabled === false || Number(profile.rgb?.brightness) <= 0) { requestRgbFrame(); return; }
+    // ~30 fps; a frame is skipped while the previous one is still in the USB queue.
     rgbAnimationTimer = setInterval(() => {
       if (!d6Device || isApplyingProfile || rgbFramePending) return;
-      const now = Date.now();
-      if (now - last < 33) return;
-      last = now;
       rgbFramePending = true;
-      sendRgbFrame(now).catch(showDeviceError).finally(() => { rgbFramePending = false; });
-    }, 16);
+      sendRgbFrame(Date.now()).catch(showDeviceError).finally(() => { rgbFramePending = false; });
+    }, 33);
   }
   function isGifImage(source) { return /^data:image\/gif(?:[;,])/i.test(source || '') || /\.gif(?:[?#]|$)/i.test(source || ''); }
   function gifDelayMs(frame) {
@@ -1531,23 +1665,25 @@
     deviceImageTransferQueue = transfer.catch(() => {});
     return transfer;
   }
+  // Canvases are reused between GIF frames instead of allocating 16 new ones each time.
+  const panoramaCanvas = document.createElement('canvas'); panoramaCanvas.width = 560; panoramaCanvas.height = 336;
+  const panoramaTiles = Array.from({ length: 15 }, () => { const c = document.createElement('canvas'); c.width = 112; c.height = 112; return c; });
   async function panoramaTileJpegs(source) {
     const image = await loadDeviceImage(source);
     const sourceW = image.naturalWidth || image.displayWidth || image.width, sourceH = image.naturalHeight || image.displayHeight || image.height;
     const fullWidth = 560, fullHeight = 336, scale = Math.max(fullWidth / sourceW, fullHeight / sourceH);
-    const full = document.createElement('canvas'); full.width = fullWidth; full.height = fullHeight;
-    const fullContext = full.getContext('2d');
+    const fullContext = panoramaCanvas.getContext('2d');
+    fullContext.clearRect(0, 0, fullWidth, fullHeight);
     fullContext.drawImage(image, (fullWidth - sourceW * scale) / 2, (fullHeight - sourceH * scale) / 2, sourceW * scale, sourceH * scale);
-    const tiles = [];
-    for (let index = 0; index < 15; index++) {
-      const tile = document.createElement('canvas'); tile.width = 112; tile.height = 112;
-      const context = tile.getContext('2d'); context.translate(112, 112); context.rotate(Math.PI);
-      context.drawImage(full, (index % 5) * 112, Math.floor(index / 5) * 112, 112, 112, 0, 0, 112, 112);
+    // Encode all 15 tiles in parallel; the browser compresses them off the main thread.
+    return Promise.all(panoramaTiles.map(async (tile, index) => {
+      const context = tile.getContext('2d');
+      context.setTransform(-1, 0, 0, -1, 112, 112);
+      context.drawImage(panoramaCanvas, (index % 5) * 112, Math.floor(index / 5) * 112, 112, 112, 0, 0, 112, 112);
       const blob = await new Promise(resolve => tile.toBlob(resolve, 'image/jpeg', 0.82));
       if (!blob) throw new Error('Не удалось подготовить изображение для экрана D6');
-      tiles.push(new Uint8Array(await blob.arrayBuffer()));
-    }
-    return tiles;
+      return new Uint8Array(await blob.arrayBuffer());
+    }));
   }
   function keyHasGif(key) {
     return isGifImage(key?.image) || isGifImage(key?.iconImage);
@@ -1572,7 +1708,12 @@
         try {
           if (await advanceGifFrame(state)) {
             const tiles = await panoramaTileJpegs(wallpaper.image);
-            for (let index = 0; index < 15 && d6Device?.opened && !isApplyingProfile; index++) await sendImageToScreen(tiles[index], keyToScreen[index]);
+            // Many GIFs only move in part of the frame: skip tiles whose pixels did not change.
+            for (let index = 0; index < 15 && d6Device?.opened && !isApplyingProfile; index++) {
+              if (sameBytes(tiles[index], lastScreenBytes[index])) continue;
+              await sendImageToScreen(tiles[index], keyToScreen[index]);
+              lastScreenBytes[index] = tiles[index];
+            }
           }
         } catch (error) { if (d6Device?.opened) showDeviceError(error); }
         finally { gifAnimationRunning = false; }
@@ -1595,11 +1736,19 @@
           if (state && await advanceGifFrame(state)) changedSources.add(source);
         }
         if (!changedSources.size) return;
+        const indexes = [];
         for (let index = 0; index < 15; index++) {
           const key = profile.keys[String(index + 1)];
-          if (!d6Device?.opened || isApplyingProfile || ![key?.image, key?.iconImage].some(source => changedSources.has(source))) continue;
-          const bytes = await profileKeyJpeg(key, 0.82);
-          await sendImageToScreen(bytes, keyToScreen[index]);
+          if ([key?.image, key?.iconImage].some(source => changedSources.has(source))) indexes.push(index);
+        }
+        // Encode every animated key first (in parallel), then stream them over USB.
+        const frames = await Promise.all(indexes.map(index => profileKeyJpeg(profile.keys[String(index + 1)], 0.82)));
+        for (let i = 0; i < indexes.length; i++) {
+          const index = indexes[i];
+          if (!d6Device?.opened || isApplyingProfile) break;
+          if (sameBytes(frames[i], lastScreenBytes[index])) continue;
+          await sendImageToScreen(frames[i], keyToScreen[index]);
+          lastScreenBytes[index] = frames[i];
         }
       } catch (error) { if (d6Device?.opened) showDeviceError(error); }
       finally { gifAnimationRunning = false; }
@@ -1630,6 +1779,7 @@
       const outSize = reportLength(device, 'output', 0);
       if (outSize !== 1024) throw new Error(`D6 сообщил размер выходного HID-отчёта ${outSize ?? 'неизвестен'}, ожидалось 1024 байта`);
       d6Device = device;
+      resetDeviceScreenState();
       device.addEventListener('inputreport', onD6Input);
       ensureHidListeners();
       deviceConnecting = false;
@@ -1639,7 +1789,7 @@
       await sendFrame(frame([0x43, 0x4c, 0x45], [0, 0, 0, 0xff]));
       await sendFrame(frame([0x53, 0x54, 0x50]));
       deviceHeartbeatTimer = setInterval(() => { if (!deviceImageTransferRunning) sendFrame(frame([0x43,0x4f,0x4e,0x4e,0x45,0x43,0x54])).catch(showDeviceError); }, 8000);
-      await applyProfileToDevice();
+      await applyProfileToDevice({ force: true });
     } catch (e) {
       if (device.opened) try { await device.close(); } catch {}
       clearInterval(deviceHeartbeatTimer); deviceHeartbeatTimer = null;
@@ -1732,7 +1882,9 @@
       if (!response.ok) throw new Error(result.error || 'Не удалось выполнить действие');
     } catch (e) { toast(`Клавиша ${keyIndex}: ${e.message}`); }
   }
-  async function profileKeyJpeg(key, quality = 0.96) {
+  // 0.92 is visually identical on the 112×112 LCD but noticeably smaller,
+  // so each key needs fewer 1 KB USB reports.
+  async function profileKeyJpeg(key, quality = 0.92) {
     const canvas = document.createElement('canvas'); canvas.width = 112; canvas.height = 112;
     const ctx = canvas.getContext('2d');
     // The D6 panel is mounted upside down relative to its USB image coordinates.
@@ -1817,39 +1969,52 @@
   }
   async function applyProfileToDevice(options = {}) {
     const quiet = options?.quiet === true;
+    const force = options?.force === true;
     if (!d6Device) return;
     if (isApplyingProfile) { autoSyncPending = true; return; }
-    if (dirty && !flushFields()) { showPage('keys'); showTab('action'); toast('Сначала исправь ошибку в JSON действия'); return; }
+    if (!quiet && dirty && !flushFields()) { showPage('keys'); showTab('action'); toast('Сначала исправь ошибку в JSON действия'); return; }
     clearTimeout(autoSyncTimer); autoSyncTimer = null; autoSyncPending = false;
     stopGifAnimation();
-    const keysSnapshot = structuredClone(profile.keys);
-    const wallpaperSnapshot = structuredClone(profile.wallpaper);
-    const sendingFingerprint = deviceVisualFingerprint(keysSnapshot, wallpaperSnapshot);
+    const wallpaper = profile.wallpaper;
+    const panorama = !!(wallpaper?.enabled && wallpaper.image);
+    const fingerprints = screenFingerprints(profile.keys, wallpaper);
+    const sendingFingerprint = fingerprints.join('|');
     const sendingBrightness = profile.device?.brightness ?? 100;
+    // Only screens whose picture changed are re-encoded and re-sent; a full
+    // refresh happens on connection and when "Синхронизировать" is pressed.
+    const changed = [];
+    for (let index = 0; index < 15; index++) if (force || sentScreens[index] !== fingerprints[index]) changed.push(index);
     let applied = false;
     isApplyingProfile = true; updateStatus();
-    $('applyButton').textContent = 'Отправляю…'; $('sendFromDevice').textContent = 'Отправляю…';
     clearInterval(rgbAnimationTimer); rgbAnimationTimer = null;
     try {
       await deviceImageTransferQueue;
-      await sendBrightness(sendingBrightness);
-      const keyToScreen = [11,12,13,14,15,6,7,8,9,10,1,2,3,4,5];
-      if (wallpaperSnapshot?.enabled && wallpaperSnapshot.image) {
-        const tiles = await panoramaTileJpegs(wallpaperSnapshot.image);
-        for (let index = 0; index < 15; index++) {
-          $('applyButton').textContent = `Отправляю полотно ${index + 1}/15…`;
-          await sendImageToScreen(tiles[index], keyToScreen[index]);
-          await new Promise(resolve => setTimeout(resolve, 18));
+      if (force || lastSentBrightness !== sendingBrightness) { await sendBrightness(sendingBrightness); lastSentBrightness = sendingBrightness; }
+      if (changed.length) {
+        let images;
+        if (panorama) {
+          const tiles = await panoramaTileJpegs(wallpaper.image);
+          images = changed.map(index => tiles[index]);
+        } else {
+          images = await Promise.all(changed.map(async index => {
+            const key = profile.keys[String(index + 1)], fp = fingerprints[index];
+            if (!keyHasGif(key) && keyJpegCache.has(fp)) return keyJpegCache.get(fp);
+            const bytes = await profileKeyJpeg(key);
+            if (!keyHasGif(key)) {
+              keyJpegCache.set(fp, bytes);
+              if (keyJpegCache.size > 90) keyJpegCache.delete(keyJpegCache.keys().next().value);
+            }
+            return bytes;
+          }));
         }
-      } else {
-        for (let index = 0; index < 15; index++) {
-          $('applyButton').textContent = `Отправляю ${index + 1}/15…`;
-          const bytes = await profileKeyJpeg(keysSnapshot[String(index + 1)]);
-          await sendImageToScreen(bytes, keyToScreen[index]);
-          await new Promise(resolve => setTimeout(resolve, 18));
+        for (let i = 0; i < changed.length; i++) {
+          const index = changed[i];
+          if (changed.length > 1) $('applyButton').textContent = `Отправляю ${i + 1}/${changed.length}…`;
+          await sendImageToScreen(images[i], KEY_TO_SCREEN[index]);
+          sentScreens[index] = fingerprints[index]; lastScreenBytes[index] = images[i];
+          if (i < changed.length - 1) await new Promise(resolve => setTimeout(resolve, 18));
         }
       }
-      await sendRgbFrame(Date.now());
       appliedThisSession = true;
       lastAppliedFingerprint = sendingFingerprint;
       applied = true;
@@ -1945,5 +2110,5 @@
   $('updateDismiss')?.addEventListener('click', () => { $('updateNotice').hidden = true; });
   $('updateAction')?.addEventListener('click', () => void applyDownloadedUpdate());
   showPage(location.hash.slice(1) || (() => { try { return localStorage.getItem(PAGE_KEY); } catch { return null; } })() || 'device');
-  renderDeckPages(); fillRgb(); fillInspector(); renderGrid(); setDeviceState('', 'Не подключён'); void startLocalService();
+  renderDeckPages(); fillRgb(); renderIconLibrary(); fillInspector(); renderGrid(); setDeviceState('', 'Не подключён'); void startLocalService();
 })();

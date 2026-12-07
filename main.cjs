@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const zlib = require('node:zlib');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
@@ -228,11 +228,112 @@ function listWindowsStoreApps() {
   });
 }
 
-function macAppIconDataUrl(appPath) {
+// Runs a helper program without blocking Electron's main thread. The previous
+// synchronous spawn froze the whole app (window, HTTP server, D6 key handling)
+// for as long as osascript or PowerShell took to start — often 0.3–1 s per press.
+function runProcess(command, args, { timeout = 8000 } = {}) {
+  return new Promise(resolve => {
+    let stdout = '', stderr = '', settled = false, timer = null;
+    const done = result => { if (settled) return; settled = true; clearTimeout(timer); resolve({ stdout, stderr, ...result }); };
+    let child;
+    try { child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (error) { return done({ status: null, error }); }
+    timer = setTimeout(() => { child.kill(); done({ status: null, error: new Error('Команда не ответила вовремя') }); }, timeout);
+    child.stdout.setEncoding('utf8'); child.stdout.on('data', chunk => { if (stdout.length < 2_000_000) stdout += chunk; });
+    child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { if (stderr.length < 16_000) stderr += chunk; });
+    child.once('error', error => done({ status: null, error }));
+    child.once('close', status => done({ status }));
+  });
+}
+
+// Windows: one PowerShell process is started in advance and kept running with
+// System.Windows.Forms and the media-key API already loaded. Each D6 press then
+// costs a single line on stdin instead of launching PowerShell (~0.5–1 s).
+const WINDOWS_INPUT_WORKER_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class D6StudioInputKeys {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
+}
+'@
+[Console]::Out.WriteLine('ready'); [Console]::Out.Flush()
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $parts = $line.Split(' ')
+  if ($parts.Length -lt 3) { continue }
+  try {
+    $value = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[2]))
+    if ($parts[1] -eq 'keys') { [System.Windows.Forms.SendKeys]::SendWait($value) }
+    elseif ($parts[1] -eq 'media') { $k = [byte][int]$value; [D6StudioInputKeys]::keybd_event($k, 0, 0, [UIntPtr]::Zero); [D6StudioInputKeys]::keybd_event($k, 0, 2, [UIntPtr]::Zero) }
+    [Console]::Out.WriteLine($parts[0] + ' ok')
+  } catch {
+    [Console]::Out.WriteLine($parts[0] + ' err ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.Exception.Message)))
+  }
+  [Console]::Out.Flush()
+}
+`;
+let windowsInputWorker = null;
+function windowsPowerShellPath() {
+  return path.join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+function getWindowsInputWorker() {
+  if (windowsInputWorker && !windowsInputWorker.dead) return windowsInputWorker;
+  const child = spawn(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(WINDOWS_INPUT_WORKER_SCRIPT, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const worker = { child, pending: new Map(), nextId: 1, dead: false, buffer: '' };
+  let readyResolve, readyReject;
+  worker.ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
+  worker.ready.catch(() => {});
+  const kill = () => {
+    if (worker.dead) return;
+    worker.dead = true; clearTimeout(readyTimer);
+    readyReject(new Error('PowerShell остановлен'));
+    for (const item of worker.pending.values()) { clearTimeout(item.timer); item.reject(new Error('PowerShell остановлен')); }
+    worker.pending.clear();
+    try { child.kill(); } catch {}
+    if (windowsInputWorker === worker) windowsInputWorker = null;
+  };
+  const readyTimer = setTimeout(kill, 15_000);
+  worker.kill = kill;
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    worker.buffer += chunk;
+    let newline;
+    while ((newline = worker.buffer.indexOf('\n')) >= 0) {
+      const line = worker.buffer.slice(0, newline).trim(); worker.buffer = worker.buffer.slice(newline + 1);
+      if (line === 'ready') { clearTimeout(readyTimer); readyResolve(); continue; }
+      const [id, status, message] = line.split(' ');
+      const item = worker.pending.get(Number(id)); if (!item) continue;
+      worker.pending.delete(Number(id)); clearTimeout(item.timer);
+      if (status === 'ok') item.resolve();
+      else item.reject(new Error(message ? Buffer.from(message, 'base64').toString('utf8') : 'Не удалось отправить клавишу'));
+    }
+  });
+  child.once('error', kill);
+  child.once('exit', kill);
+  child.stdin.on('error', kill);
+  windowsInputWorker = worker;
+  return worker;
+}
+async function windowsInput(op, value) {
+  const worker = getWindowsInputWorker();
+  await worker.ready;
+  return new Promise((resolve, reject) => {
+    const id = worker.nextId++;
+    const timer = setTimeout(() => { worker.pending.delete(id); reject(new Error('PowerShell не ответил')); worker.kill(); }, 6000);
+    worker.pending.set(id, { resolve, reject, timer });
+    worker.child.stdin.write(`${id} ${op} ${Buffer.from(String(value), 'utf8').toString('base64')}\n`);
+  });
+}
+
+async function macAppIconDataUrl(appPath) {
   if (!appPath.toLowerCase().endsWith('.app')) return null;
   const resources = path.join(appPath, 'Contents', 'Resources');
   const plistPath = path.join(appPath, 'Contents', 'Info.plist');
-  const info = spawnSync('/usr/bin/plutil', ['-extract', 'CFBundleIconFile', 'raw', plistPath], { encoding: 'utf8', timeout: 3000 });
+  const info = await runProcess('/usr/bin/plutil', ['-extract', 'CFBundleIconFile', 'raw', plistPath], { timeout: 3000 });
   const iconName = info.status === 0 ? info.stdout.trim() : '';
   const candidates = [];
   if (iconName) candidates.push(path.join(resources, path.extname(iconName) ? iconName : `${iconName}.icns`));
@@ -244,9 +345,9 @@ function macAppIconDataUrl(appPath) {
   if (!iconPath) return null;
   const output = path.join(os.tmpdir(), `fifine-d6-icon-${process.pid}-${crypto.randomUUID()}.png`);
   try {
-    const converted = spawnSync('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '256', iconPath, '--out', output], { encoding: 'utf8', timeout: 8000 });
-    if (converted.status !== 0 || !fs.existsSync(output)) return null;
-    return `data:image/png;base64,${fs.readFileSync(output).toString('base64')}`;
+    const converted = await runProcess('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '256', iconPath, '--out', output], { timeout: 8000 });
+    if (converted.status !== 0) return null;
+    return `data:image/png;base64,${(await fs.promises.readFile(output)).toString('base64')}`;
   } catch { return null; }
   finally { try { fs.unlinkSync(output); } catch {} }
 }
@@ -558,7 +659,7 @@ function createServer() {
         if (!iconPath || !fs.existsSync(iconPath)) return sendJson(res, 200, { icon: null });
         let icon = null;
         if (process.platform === 'darwin') {
-          icon = macAppIconDataUrl(iconPath);
+          icon = await macAppIconDataUrl(iconPath);
         } else {
           try {
             const nativeIcon = await app.getFileIcon(iconPath, { size: 'large' });
@@ -771,7 +872,7 @@ async function runApp(config) {
   const target = typeof selected === 'string' ? selected.trim() : String(selected?.path || '').trim();
   if (!target && !(process.platform === 'win32' && selected && typeof selected === 'object' && selected.appId)) throw new Error(`Не выбрано приложение для ${platformKey === 'windows' ? 'Windows' : 'Mac'}`);
   if (process.platform === 'darwin') {
-    const result = spawnSync('open', ['-a', target], { encoding: 'utf8', timeout: 10000 });
+    const result = await runProcess('open', ['-a', target], { timeout: 10000 });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error((result.stderr || 'Не удалось открыть приложение').trim());
     return 'opened';
@@ -831,7 +932,7 @@ if ($focused) { 'focused' } else { 'launch' }`;
   throw new Error('Запуск приложений поддерживается в macOS и Windows');
 }
 
-function runHotkey(config) {
+async function runHotkey(config) {
   const combo = platformValue(config, 'hotkey') || String(config[process.platform === 'win32' ? 'windows' : 'mac'] || '');
   if (!combo) throw new Error('Не задана комбинация для этой платформы');
   const parts = combo.replace(/\s/g, '').toLowerCase().split('+').filter(Boolean);
@@ -844,26 +945,28 @@ function runHotkey(config) {
     const codes = { return:36, enter:36, tab:48, space:49, delete:51, escape:53, esc:53, left:123, right:124, down:125, up:126, f1:122, f2:120, f3:99, f4:118, f5:96, f6:97, f7:98, f8:100, f9:101, f10:109, f11:103, f12:111 };
     const command = codes[key] ? `key code ${codes[key]}` : `keystroke "${key.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
     const script = `tell application "System Events" to ${command}${using.length ? ` using {${using.join(', ')}}` : ''}`;
-    const result = spawnSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 5000 });
-    if (result.status !== 0) throw new Error(result.stderr || 'Не удалось отправить горячую клавишу');
+    const result = await runProcess('osascript', ['-e', script], { timeout: 5000 });
+    if (result.status !== 0) throw new Error(result.stderr || result.error?.message || 'Не удалось отправить горячую клавишу');
   } else if (process.platform === 'win32') {
     const prefix = parts.slice(0, -1).map(p => ({ control:'^', shift:'+', option:'%', command:'#' }[p] || '')).join('');
     const key = parts.at(-1).toUpperCase();
     const special = new Set(['ENTER','TAB','SPACE','ESC','LEFT','RIGHT','UP','DOWN','DELETE','BACKSPACE','HOME','END','PGUP','PGDN']);
     const sendKeys = prefix + (special.has(key) ? `{${key}}` : key);
+    try { await windowsInput('keys', sendKeys); return; } catch (error) { console.warn('[D6 Studio] fast hotkey path failed, falling back:', error.message); }
     const escaped = sendKeys.replace(/'/g, "''");
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escaped}')`], { encoding: 'utf8', timeout: 8000 });
-    if (result.status !== 0) throw new Error(result.stderr || 'Не удалось отправить горячую клавишу');
+    const result = await runProcess('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escaped}')`], { timeout: 8000 });
+    if (result.status !== 0) throw new Error(result.stderr || result.error?.message || 'Не удалось отправить горячую клавишу');
   } else throw new Error('Горячие клавиши доступны в macOS и Windows');
 }
 
-function runMediaAction(config) {
+async function runMediaAction(config) {
   const command = String(config.command || 'playPause');
   const allowed = new Set(['playPause', 'next', 'previous', 'volumeUp', 'volumeDown', 'mute']);
   if (!allowed.has(command)) throw new Error('Неизвестная команда управления музыкой');
   if (process.platform === 'win32') {
     const virtualKeys = { playPause: 0xB3, next: 0xB0, previous: 0xB1, volumeUp: 0xAF, volumeDown: 0xAE, mute: 0xAD };
     const key = virtualKeys[command];
+    try { await windowsInput('media', key); return; } catch (error) { console.warn('[D6 Studio] fast media-key path failed, falling back:', error.message); }
     const script = `
 $source = @'
 using System;
@@ -876,7 +979,7 @@ Add-Type -TypeDefinition $source
 [D6StudioMediaKeys]::keybd_event([byte]${key}, [byte]0, [uint32]0, [UIntPtr]::Zero)
 [D6StudioMediaKeys]::keybd_event([byte]${key}, [byte]0, [uint32]2, [UIntPtr]::Zero)
 `;
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 8000 });
+    const result = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { timeout: 8000 });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error((result.stderr || 'Не удалось отправить медиаклавишу').trim());
     return;
@@ -887,7 +990,7 @@ Add-Type -TypeDefinition $source
     const script = command === 'mute'
       ? 'set isMuted to output muted of (get volume settings)\nset volume output muted (not isMuted)'
       : `set currentVolume to output volume of (get volume settings)\n${command === 'volumeUp' ? 'if currentVolume < 95 then set currentVolume to currentVolume + 5 else set currentVolume to 100' : 'if currentVolume > 5 then set currentVolume to currentVolume - 5 else set currentVolume to 0'}\nset volume output volume currentVolume`;
-    const result = spawnSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 5000 });
+    const result = await runProcess('osascript', ['-e', script], { timeout: 5000 });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error((result.stderr || 'Не удалось изменить системную громкость').trim());
     return;
@@ -897,7 +1000,7 @@ Add-Type -TypeDefinition $source
     ? path.join(process.resourcesPath, 'mac-media-key-helper')
     : path.join(ROOT, 'assets', 'mac-media-key-helper');
   if (!fs.existsSync(helperPath)) throw new Error('Не найден системный модуль медиаклавиш. Переустанови D6 Studio.');
-  const result = spawnSync(helperPath, [command], { encoding: 'utf8', timeout: 5000 });
+  const result = await runProcess(helperPath, [command], { timeout: 5000 });
   if (result.error) throw result.error;
   if (result.status === 3) throw new Error('macOS не разрешила медиаклавиши. Разреши FIFINE D6 Studio в запросе macOS и нажми клавишу ещё раз.');
   if (result.status !== 0) throw new Error((result.stderr || 'Не удалось отправить системную медиаклавишу').trim());
@@ -907,8 +1010,8 @@ async function executeAction(action, runtime = {}, depth = 0) {
   if (depth > 8) throw new Error('Слишком глубокая вложенность действий');
   const config = action.config && typeof action.config === 'object' ? action.config : {};
   switch (action.type) {
-    case 'hotkey': case 'discord': runHotkey(config); return;
-    case 'media': runMediaAction(config); return;
+    case 'hotkey': case 'discord': return runHotkey(config);
+    case 'media': return runMediaAction(config);
     case 'telegram': return sendTelegramMessage(config);
     case 'command': case 'plugin': {
       const command = platformValue(config, action.type === 'plugin' ? 'command' : 'command') || String(config.command || config[process.platform === 'win32' ? 'windows' : 'mac'] || '');
@@ -988,6 +1091,9 @@ if (!handleSquirrelStartup()) {
       setupWindowsTray();
       setupWindowsStartup();
       return createWindow();
+    }).then(() => {
+      // Start the hotkey helper ahead of time so the first D6 press is instant too.
+      if (process.platform === 'win32') setTimeout(() => { try { getWindowsInputWorker(); } catch {} }, 1500);
     }).catch(error => { console.error(error); dialog.showErrorBox('Fifine D6 Studio', `Не удалось запустить приложение: ${error.message}\nЗакрой старую версию D6 Studio и попробуй снова.`); app.quit(); });
   }
 }
@@ -998,5 +1104,6 @@ app.on('before-quit', () => {
   if (tray) { tray.destroy(); tray = null; }
   if (server) server.close();
   if (telegramWorker) { const worker = telegramWorker; telegramWorker = null; void worker.terminate(); }
+  if (windowsInputWorker) windowsInputWorker.kill();
   rejectTelegramRequests(new Error('Приложение закрывается'));
 });

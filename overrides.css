@@ -226,3 +226,14 @@ h1{color:#503746}
 @media(max-width:520px){.icon-gallery{grid-template-columns:repeat(6,minmax(0,1fr))}}
 @media(max-width:980px){.sidebar{background:#fffafd}.statusbar{background:#fffafdE8}}
 @media(max-width:900px){.panorama-panel{align-items:flex-start;flex-direction:column}.panorama-note{flex:none}}
+
+/* ── производительность ──
+   Размытие под липкой шапкой пересчитывалось при каждом кадре прокрутки;
+   непрозрачный фон выглядит так же, но не нагружает видеокарту. */
+.statusbar{backdrop-filter:none;background:#fffafd}
+@media(max-width:980px){.statusbar{background:#fffafd}}
+/* Иконки вне видимой части галереи не отрисовываются, пока до них не прокрутят. */
+.icon-gallery>.icon-choice,.icon-gallery>.pack-icon-card{content-visibility:auto;contain-intrinsic-size:auto 49px}
+/* Изменение одной клавиши не заставляет браузер пересчитывать соседние. */
+.deck-key{contain:layout style}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{transition:none!important;animation:none!important}}
